@@ -170,7 +170,7 @@ class AppConfig:
     # Vector store: Qdrant 
     qdrant_path: str = "cache/qdrant_db"  # local persistence path
 
-    whisper_model_size: str = "large-v3"   # "small", "medium", "large-v3"
+    whisper_model_size: str = "small"   # "small", "medium", "large-v3"
     whisper_device: str = "cpu"         # "cpu" or "cuda"
     whisper_compute_type: str = "int8"  # "int8" or "float16"
     whisper_language: Optional[str] = None
@@ -912,8 +912,14 @@ def save_transcript(
     """Persist transcript and segments to SQLite with atomic upsert."""
     with get_db() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO videos (video_id, indexed_at) VALUES (?, ?)",
-            (video_id, time.time())
+            """
+            INSERT INTO videos (video_id, url, indexed_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(video_id) DO UPDATE SET
+                indexed_at = excluded.indexed_at,
+                url = COALESCE(excluded.url, videos.url)
+            """,
+            (video_id, None, time.time()),
         )
         conn.execute(
             "INSERT OR REPLACE INTO transcripts "

@@ -1711,8 +1711,17 @@ def get_qdrant_client() -> "QdrantClient":
     return _qdrant_client_instance
 
 
-def qdrant_collection_name(video_id: str) -> str:
-    return f"yt_transcripts_{video_id}_{RETRIEVAL_CONFIG_HASH}"
+def qdrant_collection_name(video_id: str, transcript_hash: str) -> str:
+    """Return a Qdrant collection name scoped to both video and transcript.
+
+    Including transcript_hash prevents reuse of a vector collection built
+    from an earlier transcript version after Whisper settings change.
+    """
+    return (
+        f"yt_transcripts_{video_id}"
+        f"_{RETRIEVAL_CONFIG_HASH}"
+        f"_{transcript_hash}"
+    )
 
 
 def build_vector_store(
@@ -1720,13 +1729,14 @@ def build_vector_store(
     metadatas: List[Dict[str, Any]],
     embeddings: OllamaEmbeddings,
     video_id: str,
+    transcript_hash: str,
 ) -> Any:
     """Build Qdrant collection and upsert vectors."""
     if not QDRANT_AVAILABLE:
         raise ImportError("Install qdrant-client and langchain-qdrant for Qdrant support.")
 
     client = get_qdrant_client()
-    collection_name = qdrant_collection_name(video_id)
+    collection_name = qdrant_collection_name(video_id, transcript_hash)
 
     sample_vec = embeddings.embed_query("dimension check")
     vector_size = len(sample_vec)
@@ -1764,7 +1774,7 @@ def load_vector_store(
         logger.warning("Qdrant requested but qdrant dependencies are unavailable.")
         return None
 
-    collection_name = qdrant_collection_name(video_id)
+    collection_name = qdrant_collection_name(video_id, transcript_hash) 
     try:
         client = get_qdrant_client()
         # Safe collection existence check
@@ -1851,12 +1861,16 @@ def get_or_create_vector_store(state: "SessionState", runtime: RuntimeDeps) -> A
             metadatas=metadatas,
             embeddings=runtime.embeddings,
             video_id=state.video_id,
+            transcript_hash=state.transcript_hash,
         )
 
     # ── 5. Persist (Qdrant persists automatically to server) ───────────────
     if QDRANT_AVAILABLE:
         client = get_qdrant_client()
-        collection_name = qdrant_collection_name(state.video_id)
+        collection_name = qdrant_collection_name(
+            state.video_id,
+            state.transcript_hash,
+        )
         if client.collection_exists(collection_name):
             logger.info(
                 "Qdrant collection persisted: %s at %s",
@@ -2182,8 +2196,25 @@ def load_vector_stores_for_videos(
         collections = set()
 
     for vid in video_ids:
-        # Use helper to match the actual collection name on disk
-        collection_name = qdrant_collection_name(vid)
+        cache_dir = _find_retrieval_cache_dir(vid)
+        transcript_hash = ""
+
+        if cache_dir:
+            chunks_path = cache_dir / "chunks.json"
+            cached_metadata = read_json(chunks_path)
+            if isinstance(cached_metadata, dict):
+                transcript_hash = str(
+                    cached_metadata.get("transcript_hash", "")
+                )
+
+        if not transcript_hash:
+            logger.warning(
+                "No transcript hash found for video %s; cannot identify Qdrant collection.",
+                vid,
+            )
+            continue
+
+        collection_name = qdrant_collection_name(vid, transcript_hash)
         if collection_name not in collections:
             logger.debug("No Qdrant collection found for %s", vid)
             continue

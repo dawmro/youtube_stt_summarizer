@@ -2202,10 +2202,12 @@ def _find_retrieval_cache_dir(video_id: str) -> Optional[Path]:
 
     candidates: List[Tuple[float, Path]] = []
 
+    required_prefix = f"{video_id}__{RETRIEVAL_CONFIG_HASH}__"
+
     for cache_dir in PATHS.retrieval.iterdir():
         if not cache_dir.is_dir():
             continue
-        if not cache_dir.name.startswith(f"{video_id}__"):
+        if not cache_dir.name.startswith(required_prefix):
             continue
 
         chunks_path = cache_dir / "chunks.json"

@@ -20,6 +20,7 @@ import hashlib
 import heapq
 import json
 import logging
+import math
 import re
 import requests
 import subprocess
@@ -1347,12 +1348,45 @@ class RetrievalChunk:
 # RETRIEVAL CHUNKING
 # =============================================================================
 
-def cosine_similarity(a: List[float], b: List[float]) -> float:
-    """Compute cosine similarity between two embedding vectors."""
-    dot = sum(x * y for x, y in zip(a, b))
-    norm_a = sum(x * x for x in a) ** 0.5
-    norm_b = sum(y * y for y in b) ** 0.5
-    return dot / (norm_a * norm_b) if norm_a > 0 and norm_b > 0 else 0.0
+def cosine_similarity(
+    a: List[float],
+    b: List[float],
+    b_norm: Optional[float] = None,
+) -> float:
+    """Compute cosine similarity between two equal-length embedding vectors.
+
+    Args:
+        a: First embedding vector.
+        b: Second embedding vector.
+        b_norm: Optional precomputed Euclidean norm of `b`. Supplying it avoids
+            recomputing the norm when the same embedding is compared repeatedly.
+
+    Returns:
+        Cosine similarity in [-1.0, 1.0]. Returns 0.0 if either vector is zero.
+    """
+    if len(a) != len(b):
+        raise ValueError(
+            f"Embedding dimension mismatch: {len(a)} != {len(b)}"
+        )
+
+    dot = 0.0
+    norm_a = 0.0
+
+    for a_value, b_value in zip(a, b):
+        dot += a_value * b_value
+        norm_a += a_value * a_value
+
+    norm_a = math.sqrt(norm_a)
+
+    if b_norm is None:
+        norm_b = math.sqrt(sum(value * value for value in b))
+    else:
+        norm_b = b_norm
+
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+
+    return dot / (norm_a * norm_b)
 
 
 def build_retrieval_chunks(
@@ -1360,19 +1394,19 @@ def build_retrieval_chunks(
     embeddings: OllamaEmbeddings,
 ) -> List[RetrievalChunk]:
     """Group TranscriptSegment objects into semantically coherent RetrievalChunks.
-    
+
     Strategy:
     1. Filter segments with usable text.
     2. Batch-embed each segment.
-    3. Merge adjacent segments when cosine similarity >= threshold AND
-       combined length <= semantic_chunk_max_chars.
-    4. Preserve exact timestamp boundaries & segment_ids for citation rendering.
+    3. Merge adjacent segments when the mean embedding of the current window
+       is sufficiently similar to the next segment AND the combined text
+       remains within the configured character limit.
+    4. Preserve exact timestamp boundaries and segment IDs for citations.
     """
     valid = [s for s in segments if s.text.strip()]
     if not valid:
         return []
 
-    # Batch embed all valid segments (Ollama handles batching efficiently)
     segment_texts = [s.text for s in valid]
     with log_time("embed segments for semantic chunking"):
         segment_embeddings = embeddings.embed_documents(segment_texts)
@@ -1382,24 +1416,35 @@ def build_retrieval_chunks(
     idx = 0
 
     while idx < len(valid):
-        # Start a new chunk with the current segment
         window: List[TranscriptSegment] = [valid[idx]]
-        window_emb = segment_embeddings[idx]
+        window_embeddings: List[List[float]] = [segment_embeddings[idx]]
+        window_emb: List[float] = segment_embeddings[idx]
         char_count = len(valid[idx].text)
         j = idx + 1
 
-        # Greedily merge forward while semantic similarity & length allow
         while j < len(valid):
             next_seg = valid[j]
             next_emb = segment_embeddings[j]
             next_len = len(next_seg.text)
 
             sim = cosine_similarity(window_emb, next_emb)
-            if sim >= CFG.semantic_chunk_threshold and (char_count + next_len) <= CFG.semantic_chunk_max_chars:
+
+            if (
+                sim >= CFG.semantic_chunk_threshold
+                and char_count + next_len <= CFG.semantic_chunk_max_chars
+            ):
                 window.append(next_seg)
+                window_embeddings.append(next_emb)
                 char_count += next_len
-                # Update window embedding to running average for next comparison
-                window_emb = [(a + b) / 2 for a, b in zip(window_emb, next_emb)]
+
+                # Mean of every embedding currently in the window.
+                member_count = len(window_embeddings)
+                embedding_size = len(window_emb)
+                window_emb = [
+                    sum(member[dim] for member in window_embeddings) / member_count
+                    for dim in range(embedding_size)
+                ]
+
                 j += 1
             else:
                 break
@@ -1414,9 +1459,13 @@ def build_retrieval_chunks(
             )
         )
         chunk_id += 1
-        idx = j  # Jump to first unmerged segment
+        idx = j
 
-    logger.info("Semantic chunking complete: %d segments → %d chunks", len(valid), len(chunks))
+    logger.info(
+        "Semantic chunking complete: %d segments → %d chunks",
+        len(valid),
+        len(chunks),
+    )
     return chunks
 
 

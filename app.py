@@ -2904,20 +2904,6 @@ def diarize_audio_acoustic(
         return ["Unknown"] * len(segments)
     
 
-# ── Post-processing merge helper  ───────
-def merge_adjacent_speaker_labels(labels: List[str]) -> List[str]:
-    """Merge consecutive identical speaker labels to fix over-segmentation."""
-    if not labels:
-        return labels
-    merged = [labels[0]]
-    for lbl in labels[1:]:
-        if lbl != merged[-1]:
-            merged.append(lbl)
-        # If same as previous, keep it (no change needed, but ensures continuity)
-    # Actually, we want to keep the list length identical to segments.
-    # The real fix is to ensure pyannote/LLM doesn't split unnecessarily.
-    # But if they do, we can smooth short alternating labels:
-    return labels  # Length must match segments. Smoothing happens at turn level.    
 
 # =============================================================================
 # Q&A CONTEXT BUILDER

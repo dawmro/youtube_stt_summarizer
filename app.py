@@ -12,7 +12,7 @@ Render clickable YouTube timestamp links in Q&A answers.
 
 import os
 # Must be set before any C extension (CTranslate2, OpenMP) is loaded.
-# os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 # os.environ["OMP_NUM_THREADS"] = "4"
 # os.environ["MKL_NUM_THREADS"] = "4"
 
@@ -28,6 +28,8 @@ import sqlite3
 import tempfile
 import time
 import threading
+import wave
+
 from contextlib import contextmanager
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
@@ -36,6 +38,7 @@ from pathlib import Path
 from typing import Any, Dict, Generator, Iterable, List, NamedTuple, Optional, Tuple
 
 import gradio as gr
+import numpy as np
 import tiktoken
 import torch
 # torch.set_num_threads(4)
@@ -49,6 +52,7 @@ from langchain_core.runnables import RunnableSequence
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from faster_whisper import WhisperModel
+from faster_whisper.audio import decode_audio
 
 try:
     from langchain_qdrant import Qdrant, QdrantVectorStore 
@@ -505,14 +509,17 @@ def write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
 # AUDIO PIPELINE
 # =============================================================================
 
-def download_audio(video_url: str, output_dir: Path) -> Path:
-    """Download source audio using yt-dlp.
-
-    Business logic:
-    keep the source download separate from ffmpeg normalization so failures are
-    easier to reason about and retry.
-    """
+def download_audio(video_url: str, output_dir: Path, force: bool = False) -> Path:
+    """Download source audio using yt-dlp, reusing existing cached file if available."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    if not force:
+        existing = [
+            p for p in sorted(output_dir.glob("source.*"), key=lambda p: p.stat().st_mtime)
+            if p.is_file() and p.stat().st_size > 0 and not p.name.endswith(".part")
+        ]
+        if existing:
+            return existing[-1]
+
     remove_matching_files(output_dir, "source.")
     out_template = str(output_dir / "source.%(ext)s")
     run_command(["yt-dlp", "-f", "bestaudio/best", "-o", out_template, video_url])
@@ -523,8 +530,11 @@ def download_audio(video_url: str, output_dir: Path) -> Path:
     return candidates[-1]
 
 
-def convert_to_wav_16k_mono(input_audio: Path, output_wav: Path) -> Path:
+def convert_to_wav_16k_mono(input_audio: Path, output_wav: Path, force: bool = False) -> Path:
     """Normalize audio into 16kHz mono WAV for local Whisper inference."""
+    if not force and output_wav.is_file() and output_wav.stat().st_size > 44:  # > 44-byte WAV header
+        return output_wav
+
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     run_command(
         [
@@ -538,6 +548,23 @@ def convert_to_wav_16k_mono(input_audio: Path, output_wav: Path) -> Path:
         ]
     )
     return output_wav
+
+
+TARGET_SAMPLE_RATE = 16000
+
+def load_pcm16_wav(wav_path: Path, expected_sr: int = TARGET_SAMPLE_RATE) -> np.ndarray:
+    """Read a mono 16-bit PCM WAV file into a normalized float32 numpy array."""
+    with wave.open(str(wav_path), "rb") as wf:
+        if wf.getnchannels() != 1 or wf.getsampwidth() != 2 or wf.getframerate() != expected_sr:
+            raise ValueError(
+                f"Expected {expected_sr}Hz mono 16-bit WAV, got "
+                f"{wf.getframerate()}Hz, {wf.getnchannels()}ch, {wf.getsampwidth() * 8}-bit"
+            )
+        raw_bytes = wf.readframes(wf.getnframes())
+
+    audio = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32)
+    audio /= 32768.0
+    return audio
 
 
 # =============================================================================
@@ -949,8 +976,14 @@ def transcribe_audio(
     if CFG.whisper_language:
         kwargs["language"] = CFG.whisper_language
 
+
+    with log_time("load wav"):
+        audio_array = load_pcm16_wav(audio_path)
+
     with log_time("create whisper generator"):
-        segments, info = runtime.whisper.transcribe(str(audio_path), **kwargs)
+        # Pass the already-decoded numpy array instead of str(audio_path)
+        segments, info = runtime.whisper.transcribe(audio_array, **kwargs)
+
     with log_time("run whisper inference for chunk"):
         transcript_lines: List[str] = []
         structured_segments: List[TranscriptSegment] = []

@@ -3069,7 +3069,7 @@ def generate_chapters(
     for chunk_idx, chunk_segs in enumerate(chunks):
         # Compact segment representation for prompt efficiency
         seg_lines = [
-            f"[{i}] {seconds_to_hhmmss(s.start)}-{seconds_to_hhmmss(s.end)}: {s.text[:120]}"
+            f"[{i}] {seconds_to_hhmmss(s.start)}-{seconds_to_hhmmss(s.end)}: {s.text}"
             for i, s in enumerate(chunk_segs)
         ]
         prompt_text = "\n".join(seg_lines)

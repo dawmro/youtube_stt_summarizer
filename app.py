@@ -250,7 +250,9 @@ TIKTOKEN_ENC = tiktoken.get_encoding("cl100k_base")
 # Compiled pattern used by render_clickable_answer.
 # Defined at module level so they are compiled once, not per call.
 # Matches [S1], [S1, S2], [S1][S2], or standalone S1
-CITATION_PATTERN = re.compile(r"\[?\s*(S\s*\d+(?:\s*,\s*S\s*\d+)*)\s*\]?")
+CITATION_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])\[?\s*(S\s*\d+(?:\s*,\s*S\s*\d+)*)\s*\]?(?![A-Za-z0-9])"
+)
 
 # Heavy objects like Qdrant stores & BM25 indexes live in process memory.
 _VECTOR_STORE_CACHE = ThreadSafeLRUCache(maxsize=16) 

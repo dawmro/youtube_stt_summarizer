@@ -2862,26 +2862,48 @@ def diarize_audio_acoustic(
         logger.info("✓ Found %d diarization tracks", len(tracks))
 
         speaker_labels = ["Unknown"] * len(segments)
-
-        seg_idx = 0
+        speaker_overlap: List[Dict[str, float]] = [
+            {} for _ in range(len(segments))
+        ]
         mapped_segments = 0
 
+        seg_idx = 0
+
         for turn, _, speaker in tracks:
-            # advance segments until they could overlap
-            while seg_idx < len(segments) and segments[seg_idx].end <= turn.start:
+            # Advance to the first segment that can overlap this turn.
+            while (
+                seg_idx < len(segments)
+                and segments[seg_idx].end <= turn.start
+            ):
                 seg_idx += 1
 
             j = seg_idx
-            while j < len(segments) and segments[j].start < turn.end:
-                seg = segments[j]
-                overlap = max(0.0, min(seg.end, turn.end) - max(seg.start, turn.start))
 
-                if overlap >= 0.1:  # at least 100ms overlap
-                    if speaker_labels[j] == "Unknown":
-                        speaker_labels[j] = speaker
-                        mapped_segments += 1
+            while j < len(segments) and segments[j].start < turn.end:
+                segment = segments[j]
+                overlap = max(
+                    0.0,
+                    min(segment.end, turn.end)
+                    - max(segment.start, turn.start),
+                )
+
+                if overlap >= 0.1:
+                    speaker_overlap[j][speaker] = (
+                        speaker_overlap[j].get(speaker, 0.0) + overlap
+                    )
 
                 j += 1
+
+        for idx, overlaps in enumerate(speaker_overlap):
+            if not overlaps:
+                continue
+
+            best_speaker = max(
+                overlaps,
+                key=overlaps.get,
+            )
+            speaker_labels[idx] = best_speaker
+            mapped_segments += 1
 
         unique_speakers = sorted({s for s in speaker_labels if s != "Unknown"})
         total_time = time.perf_counter() - start_total

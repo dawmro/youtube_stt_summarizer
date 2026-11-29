@@ -2638,7 +2638,20 @@ def load_cached_diarization(video_id: str, transcript_hash: str) -> Optional[Lis
             "SELECT speakers_json FROM diarization WHERE video_id = ? AND transcript_hash = ? ORDER BY saved_at DESC LIMIT 1",
             (video_id, transcript_hash)
         ).fetchone()
-    return json.loads(row["speakers_json"]) if row else None
+
+    if not row:
+        return None
+
+    try:
+        speakers = json.loads(row["speakers_json"])
+    except (json.JSONDecodeError, TypeError):
+        logger.warning(
+            "Corrupted diarization cache for %s — treating as cache miss.",
+            video_id,
+        )
+        return None
+
+    return speakers if isinstance(speakers, list) else None
 
 
 def diarize_transcript_llm(

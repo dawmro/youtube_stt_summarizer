@@ -2075,23 +2075,17 @@ def hybrid_search(
     # Qdrant score = cosine similarity (higher is better, typically [0, 1])
     dense_docs = vector_store.similarity_search_with_score(question, k=candidates)
 
-    dense_scores: List[float] = [score for _, score in dense_docs]
+    dense_scores: List[float] = [float(score) for _, score in dense_docs]
 
-    # Normalize dense scores into [0, 1] where 1.0 is best match.
-    norm_dense: List[float] = []
-    if dense_scores:
-        min_s, max_s = min(dense_scores), max(dense_scores)
-        logger.info(
-            "Dense scores: min=%.4f max=%.4f backend=qdrant",
-            min_s, max_s
-        )
+    # Use the backend similarity directly. Do not min-max normalize:
+    # relative normalization makes the worst candidate artificially 0.0.
+    norm_dense = [max(0.0, min(1.0, score)) for score in dense_scores]
 
-        if max_s > min_s:
-            # Qdrant cosine similarity: higher is better, normalize directly via min-max.
-            norm_dense = [(s - min_s) / (max_s - min_s) for s in dense_scores]
-        else:
-            # All dense scores are equal -> treat them as equally relevant.
-            norm_dense = [1.0] * len(dense_scores)
+    logger.info(
+        "Dense scores: min=%.4f max=%.4f backend=qdrant",
+        min(dense_scores) if dense_scores else 0.0,
+        max(dense_scores) if dense_scores else 0.0,
+    )
 
     # ──────────────────────────────────────────────────────────────────────
     # 2) Sparse retrieval (BM25)
@@ -2104,9 +2098,14 @@ def hybrid_search(
     # bm25.get_scores may return numpy array OR python list depending on version.
     bm25_scores = list(bm25.get_scores(query_tokens))
 
-    # Normalize BM25 scores into [0, 1].
+    # Normalize BM25 scores into [0, 1], clipping negative BM25 values.
     max_bm25 = max(bm25_scores) if bm25_scores else 0.0
-    norm_sparse = [s / max_bm25 if max_bm25 > 0 else 0.0 for s in bm25_scores]
+    norm_sparse = [
+        max(0.0, min(1.0, score / max_bm25))
+        if max_bm25 > 0
+        else 0.0
+        for score in bm25_scores
+    ]
 
     # ──────────────────────────────────────────────────────────────────────
     # 3) Fusion: weighted sum of normalized dense and sparse scores
@@ -2345,8 +2344,8 @@ def cross_video_hybrid_search(
     1) Dense retrieval (Qdrant):
        - Queries each video's Qdrant collection for semantic similarity.
        - Retrieves top-N candidates per video.
-       - Dense scores are normalized per video because cosine similarity
-         ranges may vary across independent Qdrant collections.
+       - Uses raw cosine similarity, clamped to [0, 1], so relevance remains
+         comparable across collections using the same embedding model.
 
     2) Sparse retrieval (BM25):
        - Loads all chunks across selected videos.
@@ -2414,8 +2413,8 @@ def cross_video_hybrid_search(
     # ──────────────────────────────────────────────────────────────────────
     # 2) Dense retrieval (per video) with per-video normalization
     # ──────────────────────────────────────────────────────────────────────
-    # We normalize per-video because dense score ranges are not comparable
-    # across different Qdrant collections.
+    # Raw cosine similarity is comparable across collections when every
+    # collection uses the same embedding model and distance metric.
     dense_norm_by_key: Dict[Tuple[str, int], float] = {}
 
     with log_time("cross-video dense search"):
@@ -2431,20 +2430,25 @@ def cross_video_hybrid_search(
             if not docs:
                 continue
 
-            raw_scores = [score for _, score in docs]
-            min_s, max_s = min(raw_scores), max(raw_scores)
+            raw_scores = [float(score) for _, score in docs]
 
-            # Normalize to [0,1] where 1 is best.
-            # Qdrant uses cosine similarity (higher is better, typically [0, 1]).
-            norm_scores: List[float] = []
-            if max_s > min_s:
-                # Qdrant cosine similarity: higher is better, normalize directly via min-max.
-                norm_scores = [(s - min_s) / (max_s - min_s) for s in raw_scores]
-            else:
-                # All dense scores are equal -> treat them as equally relevant.
-                norm_scores = [1.0] * len(raw_scores)
+            # Use backend cosine similarity directly. Do not min-max normalize:
+            # relative normalization makes the worst retrieved candidate 0.0
+            # even when it is highly relevant.
+            norm_scores = [
+                max(0.0, min(1.0, score))
+                for score in raw_scores
+            ]
 
-            # Deduplicate by (video_id, chunk_id), keeping the best normalized score.
+            logger.info(
+                "Dense scores for %s: min=%.4f max=%.4f candidates=%d",
+                vid,
+                min(raw_scores) if raw_scores else 0.0,
+                max(raw_scores) if raw_scores else 0.0,
+                len(raw_scores),
+            )
+
+            # Deduplicate by (video_id, chunk_id), keeping the best score.
             for (doc, _), nd in zip(docs, norm_scores):
                 chunk_id = doc.metadata.get("chunk_id")
                 doc_vid = doc.metadata.get("video_id") or vid
@@ -2458,8 +2462,9 @@ def cross_video_hybrid_search(
                     dense_norm_by_key[key] = nd
 
     if not dense_norm_by_key:
-        logger.warning("Dense search returned 0 usable candidates across all videos.")
-        return []
+        logger.warning(
+            "Dense search returned 0 usable candidates; continuing with BM25-only retrieval."
+        )
 
     # ──────────────────────────────────────────────────────────────────────
     # 3) Load all chunks for BM25 and build lookup index
@@ -2494,7 +2499,10 @@ def cross_video_hybrid_search(
     if bm25_scores:
         max_bm25 = max(bm25_scores)
         if max_bm25 > 0:
-            norm_sparse = [s / max_bm25 for s in bm25_scores]
+            norm_sparse = [
+                max(0.0, min(1.0, score / max_bm25))
+                for score in bm25_scores
+            ]
         else:
             norm_sparse = [0.0] * len(bm25_scores)
     else:

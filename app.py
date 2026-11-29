@@ -3130,11 +3130,27 @@ def load_cached_chapters(video_id: str, transcript_hash: str) -> Optional[List[D
 # GRADIO HANDLERS
 # =============================================================================
 
-def run_llm_dynamic(llm: ChatOllama, template: str, inputs: Dict[str, str]) -> str:
-    """Run LLM with a custom prompt template using LangChain runnables.
+def run_llm_dynamic(
+    llm: ChatOllama,
+    template: str,
+    inputs: Dict[str, Any],
+) -> str:
+    """Run an LLM with a custom prompt template.
 
-    Filters inputs to only variables used in the template.
-    Prevents accidental injection of unused keys.
+    Only known `{variable}` placeholders are substituted. Literal braces,
+    including JSON examples, are preserved unchanged.
+
+    Args:
+        llm: Initialized ChatOllama instance.
+        template: Prompt template containing optional `{variable}` placeholders.
+        inputs: Values available for substitution.
+
+    Returns:
+        The model's textual response.
+
+    Raises:
+        ValueError: If the template is empty or a required variable is missing.
+        RuntimeError: If Ollama generation fails.
     """
     if not template or not template.strip():
         raise ValueError("Prompt template is empty.")
@@ -3143,26 +3159,33 @@ def run_llm_dynamic(llm: ChatOllama, template: str, inputs: Dict[str, str]) -> s
     if not template_vars:
         raise ValueError("Prompt template contains no {variables}.")
 
-    filtered_inputs = {k: v for k, v in inputs.items() if k in template_vars}
-
-    missing = template_vars - set(filtered_inputs.keys())
+    missing = template_vars - set(inputs.keys())
     if missing:
         raise ValueError(f"Missing required prompt variables: {sorted(missing)}")
 
-    prompt = PromptTemplate(template=template, input_variables=sorted(template_vars))
-    chain = prompt | llm
+    def _replace(match: re.Match[str]) -> str:
+        variable = match.group(1)
+        if variable in inputs:
+            return str(inputs[variable])
+        return match.group(0)
 
-    rendered = template.format(**filtered_inputs)
+    rendered_prompt = re.sub(r"\{(\w+)\}", _replace, template)
+
     logger.info(
         "Sending request to Ollama (%d chars, ~%d tokens)...",
-        len(rendered),
-        estimate_tokens(rendered),
+        len(rendered_prompt),
+        estimate_tokens(rendered_prompt),
     )
 
     try:
-        response = chain.invoke(filtered_inputs)
-        result = response.content if hasattr(response, "content") else str(response).strip()
-        logger.info("Ollama response received (%d chars).", len(result))
+        response = llm.invoke(rendered_prompt)
+        result = (
+            response.content
+            if hasattr(response, "content")
+            else str(response).strip()
+        )
+
+        logger.info("Received Ollama response (%d chars).", len(result))
         return result
 
     except Exception as exc:

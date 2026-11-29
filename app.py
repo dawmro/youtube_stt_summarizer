@@ -12,7 +12,7 @@ Render clickable YouTube timestamp links in Q&A answers.
 
 import os
 # Must be set before any C extension (CTranslate2, OpenMP) is loaded.
-os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+# os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 # os.environ["OMP_NUM_THREADS"] = "4"
 # os.environ["MKL_NUM_THREADS"] = "4"
 
@@ -170,12 +170,12 @@ class AppConfig:
     # Vector store: Qdrant 
     qdrant_path: str = "cache/qdrant_db"  # local persistence path
 
-    whisper_model_size: str = "small"   # "small", "medium", "large-v3"
+    whisper_model_size: str = "distil-large-v3"   # "small", "medium", "large-v3"
     whisper_device: str = "cpu"         # "cpu" or "cuda"
     whisper_compute_type: str = "int8"  # "int8" or "float16"
     whisper_language: Optional[str] = None
-    whisper_beam_size: int = 5          # usually 1-5 
-    whisper_vad_filter: bool = True    # quality: True, speed: False
+    whisper_beam_size: int = 5          # usually 1-5  speed-quality
+    whisper_vad_filter: bool = False    # quality: True, speed: False
     whisper_condition_on_previous_text: bool = True    # quality: True, speed: False
     # word_timestamps=True triggers a DTW (Dynamic Time Warping) alignment pass
     # after every decoded segment to pin each word to its exact audio position.
@@ -955,10 +955,17 @@ def transcribe_audio(
         transcript_lines: List[str] = []
         structured_segments: List[TranscriptSegment] = []
 
-        for seg_idx, seg in enumerate(segments):
+        # ensures segment_id equals the index in structured_segments, 
+        # which is the same indexing used by speaker-label lists
+        structured_index = 0
+
+        for seg in segments:
             text = seg.text.strip()
             if not text:
                 continue
+
+            seg_idx = structured_index
+            structured_index += 1
             transcript_lines.append(text)
             words: List[WordTiming] = []
             for word in getattr(seg, "words", None) or []:

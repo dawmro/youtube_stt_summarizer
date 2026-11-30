@@ -46,6 +46,38 @@ The tool uses speech-to-text, Ollama, and Retrieval-Augmented Generation (RAG). 
 
 ## How it works
 
+```
+YouTube video
+    │
+    ▼
+Audio acquisition & preprocessing
+    yt-dlp → FFmpeg → 16 kHz mono WAV
+    │
+    ▼
+Speech-to-text
+    faster-whisper
+    │
+    ▼
+Transcript + segments + timestamps
+    │
+    ├──► Persistent transcript cache (SQLite)
+    ├──► File cache (audio, downloads, retrieval chunks)
+    │
+    ├──► Summarization (Ollama)
+    ├──► Retrieval indexing (embeddings → semantic chunks → Qdrant + BM25)
+    ├──► Speaker diarization (pyannote or pause detection + LLM)
+    └──► Auto-chapters (LLM-based topic segmentation)
+                 │
+                 ▼
+        Timestamp-aware RAG
+        Qdrant dense search + BM25 keyword search + weighted fusion
+                 │
+                 ▼
+        Gradio user interface
+        Summaries, conversational Q&A, clickable citations,
+        exports, and multi-video search
+```
+
 The application processes a video in five stages:
 
 1. Download the audio with `yt-dlp`.

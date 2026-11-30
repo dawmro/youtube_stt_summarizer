@@ -63,7 +63,21 @@ try:
 except ImportError:
     QDRANT_AVAILABLE = False
 from rank_bm25 import BM25Okapi
-from pyannote.audio import Pipeline
+
+# --- Optional speaker diarization dependency ---
+try:
+    from pyannote.audio import Pipeline as PyannotePipeline
+    PYANNOTE_AVAILABLE = True
+
+except ImportError as exc:
+    PyannotePipeline = None
+    PYANNOTE_AVAILABLE = False
+
+    # Logging is configured later in the module.
+    _PYANNOTE_IMPORT_ERROR = exc
+
+else:
+    _PYANNOTE_IMPORT_ERROR = None
 
 
 load_dotenv()
@@ -623,13 +637,17 @@ class RuntimeDeps:
     llm: ChatOllama
     embeddings: OllamaEmbeddings
     whisper: WhisperModel
+    
     summary_chain: RunnableSequence
     chunk_summary_chain: RunnableSequence
     reduce_summary_chain: RunnableSequence
+
     qa_chain: RunnableSequence
     chapter_chain: RunnableSequence
     diarization_chain: RunnableSequence
-    diarization_pipeline: Optional[Pipeline]
+
+    # Optional pyannote acoustic diarization pipeline.
+    diarization_pipeline: Optional[Any]
 
 
 # =============================================================================
@@ -863,36 +881,94 @@ JSON:""",
         ["turns"],
     )
 
+    # ── Speaker diarization initialization ────────────────────────────────
+
     diarization_pipeline = None
 
-    if CFG.diarization_backend == "pyannote" and CFG.pyannote_auth_token:
-        try:
-            
-            logger.info("📦 Loading pyannote pipeline: pyannote/speaker-diarization-3.1...")
-            
-            # This downloads (if needed) AND loads the model into memory
-            pipeline = Pipeline.from_pretrained(
-                "pyannote/speaker-diarization-3.1",
-                use_auth_token=CFG.pyannote_auth_token,
-            )
-            
-            # Move to device once at startup
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            pipeline.to(device)
-            logger.info("✅ Pyannote pipeline loaded on %s", device)
-            
-            diarization_pipeline = pipeline
-            
-        except Exception as exc:
+    backend = str(CFG.diarization_backend or "none").strip().lower()
+
+    if backend == "pyannote":
+
+        if not PYANNOTE_AVAILABLE:
+
             logger.warning(
-                "⚠️ Failed to pre-load pyannote pipeline: %s. "
-                "Falling back to LLM-based diarization.",
-                exc
+                "Pyannote is not installed. "
+                "LLM-based diarization will be used instead. "
+                "Import error: %s",
+                _PYANNOTE_IMPORT_ERROR,
             )
-            diarization_pipeline = None
+
+        elif not CFG.pyannote_auth_token:
+
+            logger.warning(
+                "Pyannote authentication token is missing. "
+                "LLM-based diarization will be used instead."
+            )
+
+        else:
+
+            try:
+
+                logger.info(
+                    "Loading pyannote pipeline: "
+                    "pyannote/speaker-diarization-3.1..."
+                )
+
+                # Download the model if necessary and load it into memory.
+                pipeline = PyannotePipeline.from_pretrained(
+                    "pyannote/speaker-diarization-3.1",
+                    use_auth_token=CFG.pyannote_auth_token,
+                )
+
+                if pipeline is None:
+                    raise RuntimeError(
+                        "Pyannote returned an empty pipeline."
+                    )
+
+                # Select inference device.
+                device = torch.device(
+                    "cuda" if torch.cuda.is_available() else "cpu"
+                )
+
+                pipeline.to(device)
+
+                diarization_pipeline = pipeline
+
+                logger.info(
+                    "Pyannote pipeline loaded successfully on %s.",
+                    device,
+                )
+
+            except Exception as exc:
+
+                logger.exception(
+                    "Failed to initialize pyannote. "
+                    "LLM fallback will be used. Error: %s",
+                    exc,
+                )
+
+                diarization_pipeline = None
+
+    elif backend == "llm":
+
+        logger.info(
+            "LLM-based speaker diarization selected. "
+            "Pyannote initialization skipped."
+        )
+
+    elif backend == "none":
+
+        logger.info(
+            "Speaker diarization disabled."
+        )
+
     else:
-        logger.info("ℹ️ Pyannote diarization disabled or token missing — using LLM fallback")
-        diarization_pipeline = None
+
+        logger.error(
+            "Unsupported diarization backend '%s'. "
+            "Supported values: pyannote, llm, none.",
+            backend,
+        )
 
     logger.info("Models initialized successfully")
     return RuntimeDeps(
@@ -4129,6 +4205,7 @@ def build_interface(runtime: RuntimeDeps) -> gr.Blocks:
                     outputs=[session_file],
                 )
 
+
             # ── Tab 2: Q&A ───────────────────────────────────────────────────
             with gr.TabItem("❓ Q&A"):
 
@@ -4152,91 +4229,528 @@ def build_interface(runtime: RuntimeDeps) -> gr.Blocks:
                     qa_prompt_input = gr.Textbox(
                         label="Custom QA Prompt (leave blank to use default)",
                         lines=6,
-                        placeholder="Answer the question using ONLY the context...\nUse {context}, {question}, {chat_history} as variables.",
+                        placeholder=(
+                            "Answer the question using ONLY the context...\n"
+                            "Use {context}, {question}, {chat_history} as variables."
+                        ),
                     )
 
                 with gr.Row():
-                    ask_btn = gr.Button("🔎 Ask", variant="primary", scale=2)
-                    cancel_qa_btn = gr.Button("⛔ Cancel", variant="stop", scale=1)
+                    ask_btn = gr.Button(
+                        "🔎 Ask",
+                        variant="primary",
+                        scale=2,
+                    )
+                    cancel_qa_btn = gr.Button(
+                        "⛔ Cancel",
+                        variant="stop",
+                        scale=1,
+                    )
 
                 status_qa = gr.Label(label="Status")
+
                 qa_progress = gr.Slider(
                     label="Progress",
-                    minimum=0, maximum=100, value=0,
+                    minimum=0,
+                    maximum=100,
+                    value=0,
                     interactive=False,
                 )
-                chatbot = gr.Chatbot(label="Conversation", height=400)
+
+                chatbot = gr.Chatbot(
+                    label="Conversation",
+                    height=400,
+                )
+
+                # ── Speaker diarization ──────────────────────────────────────
 
                 with gr.Row():
-                    diarize_btn = gr.Button("🎙️ Detect Speakers", variant="secondary")
+                    diarize_btn = gr.Button(
+                        "🎙️ Detect Speakers",
+                        variant="secondary",
+                    )
 
-                diarization_status = gr.Label(label="Diarization Status")
-                diarized_transcript_out = gr.Markdown(label="Speaker-Labeled Transcript", value="")
+                diarization_status = gr.Label(
+                    label="Diarization Status"
+                )
 
-                def handle_diarize(state_payload: Dict[str, Any]) -> Tuple[str, str]:
-                    """Run diarization and return status + formatted transcript."""
+                diarized_transcript_out = gr.Markdown(
+                    label="Speaker-Labeled Transcript",
+                    value="",
+                )
+
+                def handle_diarize(
+                    state_payload: Dict[str, Any],
+                ) -> Tuple[str, str, Dict[str, Any]]:
+                    """Run speaker diarization with automatic LLM fallback.
+
+                    Backend behavior:
+                    - pyannote: Use acoustic diarization when available.
+                      Fall back to LLM when the model, audio or inference
+                      is unavailable or unsuccessful.
+                    - llm: Use transcript-based diarization directly.
+                    - none: Disable speaker diarization.
+
+                    Successful labels are cached in SQLite.
+                    Invalid or all-Unknown results are not cached.
+
+                    Always returns three Gradio outputs:
+                        (status, formatted_transcript, session_state)
+                    """
+
                     state = SessionState.from_gradio(state_payload)
+
+                    # ── 1. Validate transcript ───────────────────────────────
+
                     if not state.transcript_segments:
-                        return "❌ No transcript available. Run Summarize first.", ""
+
+                        state.use_speaker_labels = False
+
+                        return (
+                            "❌ No transcript available. Run Summarize first.",
+                            "",
+                            state.to_gradio(),
+                        )
+
+                    backend = str(
+                        CFG.diarization_backend or "none"
+                    ).strip().lower()
+
+                    # ── 2. Validate backend configuration ────────────────────
+
+                    if backend == "none":
+
+                        state.use_speaker_labels = False
+
+                        logger.info(
+                            "Speaker diarization skipped: backend is disabled."
+                        )
+
+                        return (
+                            "ℹ️ Speaker diarization is disabled in configuration.",
+                            "",
+                            state.to_gradio(),
+                        )
+
+                    if backend not in {"pyannote", "llm"}:
+
+                        state.use_speaker_labels = False
+
+                        logger.error(
+                            "Unsupported diarization backend: %s",
+                            backend,
+                        )
+
+                        return (
+                            f"❌ Unsupported diarization backend: {backend}. "
+                            "Use pyannote, llm or none.",
+                            "",
+                            state.to_gradio(),
+                        )
+
+                    # ── 3. Normalize and validate speaker labels ────────────
+
+                    def normalize_speakers(
+                        raw_labels: Any,
+                    ) -> Optional[List[str]]:
+                        """Validate diarization output against transcript segments.
+
+                        Returns None when:
+                        - The result is not a list.
+                        - The number of labels differs from segment count.
+                        - No actual speaker could be identified.
+                        """
+
+                        if not isinstance(raw_labels, list):
+                            return None
+
+                        if len(raw_labels) != len(state.transcript_segments):
+                            logger.warning(
+                                "Invalid diarization result length: "
+                                "expected=%d actual=%d",
+                                len(state.transcript_segments),
+                                len(raw_labels),
+                            )
+                            return None
+
+                        normalized = []
+
+                        for label in raw_labels:
+
+                            if not isinstance(label, str) or not label.strip():
+                                normalized.append("Unknown")
+                                continue
+
+                            label = label.strip()
+
+                            if label.casefold() == "unknown":
+                                label = "Unknown"
+
+                            normalized.append(label)
+
+                        # Do not accept an all-Unknown result as successful.
+                        known_speakers = {
+                            label
+                            for label in normalized
+                            if label != "Unknown"
+                        }
+
+                        if not known_speakers:
+                            return None
+
+                        return normalized
+
+                    # ── 4. Check cached diarization ──────────────────────────
+
+                    cached = None
+
+                    try:
+                        cached = load_cached_diarization(
+                            state.video_id,
+                            state.transcript_hash,
+                        )
+
+                    except Exception:
+                        logger.exception(
+                            "Failed to load cached diarization for %s.",
+                            state.video_id,
+                        )
+
+                    speakers = normalize_speakers(cached)
+
+                    if speakers is not None:
+
+                        unique = len({
+                            label
+                            for label in speakers
+                            if label != "Unknown"
+                        })
+
+                        logger.info(
+                            "Loaded cached diarization for %s: %d speakers.",
+                            state.video_id,
+                            unique,
+                        )
+
+                        state.use_speaker_labels = True
+
+                        markdown = format_diarized_transcript(
+                            state.transcript_segments,
+                            speakers,
+                        )
+
+                        return (
+                            f"✅ Loaded cached diarization ({unique} speakers).",
+                            markdown,
+                            state.to_gradio(),
+                        )
+
+                    if cached is not None:
+
+                        logger.warning(
+                            "Cached diarization for %s is invalid or "
+                            "contains no identifiable speakers. Recomputing.",
+                            state.video_id,
+                        )
+
+                    # ── 5. Execute selected diarization backend ───────────────
 
                     speakers = None
-                    status = ""
-                    
-                    # 1. Check Cache
-                    cached = load_cached_diarization(state.video_id, state.transcript_hash)
-                    if cached:
-                        speakers = cached
-                        logger.info("Loaded cached diarization.")
-                        status = f"✅ Loaded cached diarization ({len(set(s for s in speakers if s != 'Unknown'))} speakers)."
-                        state.use_speaker_labels = True  # Enable for future QA
-                    else:
-                        # 2. Run Diarization
-                        wav_path = PATHS.audio / state.video_id / "audio.wav"
-                        if not wav_path.exists():
-                            return "⚠️ Audio file missing. Re-run Summarize.", "", state_payload
-                        try:               
-                            if CFG.diarization_backend == "pyannote":
-                                speakers = diarize_audio_acoustic(wav_path, state.transcript_segments, runtime)
-                            else:
-                                speakers = diarize_transcript_llm(state.transcript_segments, runtime)
-                            
-                            if speakers:
-                                save_diarization(state.video_id, state.transcript_hash, speakers)
-                                unique = len(set(s for s in speakers if s != "Unknown"))
-                                status = f"✅ Detected {unique} speakers via {CFG.diarization_backend}."
-                                state.use_speaker_labels = True  # Enable for future QA
-                            else:
-                                status = "⚠️ Diarization returned empty results."
-                    
-                        except Exception as exc:
-                            logger.exception("Diarization failed")
-                            status = f"❌ Diarization failed: {exc}"
+                    used_backend = ""
+                    fallback_reason = ""
 
-                    markdown = format_diarized_transcript(state.transcript_segments, speakers or [])
-                    return status, markdown, state.to_gradio()
+                    try:
+
+                        # ── A. Direct LLM backend ────────────────────────────
+
+                        if backend == "llm":
+
+                            logger.info(
+                                "Running LLM-based diarization for %s.",
+                                state.video_id,
+                            )
+
+                            raw_speakers = diarize_transcript_llm(
+                                state.transcript_segments,
+                                runtime,
+                            )
+
+                            speakers = normalize_speakers(raw_speakers)
+
+                            used_backend = "LLM"
+
+                        # ── B. Pyannote with automatic LLM fallback ──────────
+
+                        elif backend == "pyannote":
+
+                            wav_path = (
+                                PATHS.audio
+                                / state.video_id
+                                / "audio.wav"
+                            )
+
+                            # Pyannote requires both a loaded pipeline
+                            # and the original audio file.
+
+                            if runtime.diarization_pipeline is None:
+
+                                if not PYANNOTE_AVAILABLE:
+                                    fallback_reason = (
+                                        "pyannote.audio is not installed"
+                                    )
+
+                                elif not CFG.pyannote_auth_token:
+                                    fallback_reason = (
+                                        "Pyannote authentication token is missing"
+                                    )
+
+                                else:
+                                    fallback_reason = (
+                                        "Pyannote pipeline could not be initialized"
+                                    )
+
+                            elif not wav_path.is_file():
+
+                                fallback_reason = (
+                                    "Audio WAV file is missing"
+                                )
+
+                            else:
+
+                                try:
+
+                                    logger.info(
+                                        "Running pyannote acoustic diarization "
+                                        "for %s.",
+                                        state.video_id,
+                                    )
+
+                                    raw_speakers = diarize_audio_acoustic(
+                                        wav_path,
+                                        state.transcript_segments,
+                                        runtime,
+                                    )
+
+                                    speakers = normalize_speakers(
+                                        raw_speakers
+                                    )
+
+                                    # diarize_audio_acoustic() handles internal
+                                    # inference errors by returning Unknown labels.
+                                    # Therefore, validate its result explicitly.
+
+                                    if speakers is None:
+
+                                        fallback_reason = (
+                                            "Pyannote returned no usable "
+                                            "speaker labels"
+                                        )
+
+                                except Exception as exc:
+
+                                    logger.exception(
+                                        "Pyannote inference raised an exception."
+                                    )
+
+                                    fallback_reason = (
+                                        f"Pyannote inference failed: {exc}"
+                                    )
+
+                                if fallback_reason:
+
+                                    speakers = None
+
+                            # ── C. LLM fallback ──────────────────────────────
+
+                            if fallback_reason:
+
+                                logger.warning(
+                                    "Pyannote unavailable or unsuccessful: %s. "
+                                    "Starting LLM fallback.",
+                                    fallback_reason,
+                                )
+
+                                logger.info(
+                                    "Running LLM-based diarization fallback "
+                                    "for %s.",
+                                    state.video_id,
+                                )
+
+                                raw_speakers = diarize_transcript_llm(
+                                    state.transcript_segments,
+                                    runtime,
+                                )
+
+                                speakers = normalize_speakers(
+                                    raw_speakers
+                                )
+
+                                used_backend = "LLM fallback"
+
+                            else:
+
+                                used_backend = "pyannote"
+
+                    except Exception as exc:
+
+                        logger.exception(
+                            "Speaker diarization failed for %s.",
+                            state.video_id,
+                        )
+
+                        state.use_speaker_labels = False
+
+                        return (
+                            f"❌ Diarization failed: {exc}",
+                            "",
+                            state.to_gradio(),
+                        )
+
+                    # ── 6. Validate final result ────────────────────────────
+
+                    if speakers is None:
+
+                        state.use_speaker_labels = False
+
+                        logger.warning(
+                            "No usable speaker labels produced for %s.",
+                            state.video_id,
+                        )
+
+                        return (
+                            "⚠️ Diarization completed, but no reliable "
+                            "speaker labels could be identified. "
+                            "Nothing was cached.",
+                            "",
+                            state.to_gradio(),
+                        )
+
+                    unique = len({
+                        label
+                        for label in speakers
+                        if label != "Unknown"
+                    })
+
+                    # ── 7. Save successful result ────────────────────────────
+
+                    try:
+
+                        save_diarization(
+                            state.video_id,
+                            state.transcript_hash,
+                            speakers,
+                        )
+
+                        logger.info(
+                            "Saved %s diarization for %s: %d speakers.",
+                            used_backend,
+                            state.video_id,
+                            unique,
+                        )
+
+                    except Exception:
+
+                        # Caching is optional. Do not discard successful
+                        # diarization because SQLite persistence failed.
+
+                        logger.exception(
+                            "Failed to cache diarization for %s.",
+                            state.video_id,
+                        )
+
+                    # ── 8. Update session state ──────────────────────────────
+
+                    state.use_speaker_labels = True
+
+                    markdown = format_diarized_transcript(
+                        state.transcript_segments,
+                        speakers,
+                    )
+
+                    # ── 9. Build user-facing status ──────────────────────────
+
+                    if used_backend == "LLM fallback":
+
+                        status = (
+                            f"✅ Detected {unique} speakers using "
+                            f"LLM fallback. Reason: {fallback_reason}."
+                        )
+
+                    else:
+
+                        status = (
+                            f"✅ Detected {unique} speakers using "
+                            f"{used_backend}."
+                        )
+
+                    logger.info(
+                        "Speaker diarization successful: video=%s "
+                        "backend=%s speakers=%d",
+                        state.video_id,
+                        used_backend,
+                        unique,
+                    )
+
+                    return (
+                        status,
+                        markdown,
+                        state.to_gradio(),
+                    )
 
                 diarize_btn.click(
                     fn=handle_diarize,
                     inputs=[session_state],
-                    outputs=[diarization_status, diarized_transcript_out, session_state],
+                    outputs=[
+                        diarization_status,
+                        diarized_transcript_out,
+                        session_state,
+                    ],
                 )
 
-                export_chat_btn = gr.Button("📥 Export Chat History (.md)")
-                chat_file = gr.File(label="Chat Download", interactive=False, elem_classes=["export-file"])
+                # ── Chat export ──────────────────────────────────────────────
+
+                export_chat_btn = gr.Button(
+                    "📥 Export Chat History (.md)"
+                )
+
+                chat_file = gr.File(
+                    label="Chat Download",
+                    interactive=False,
+                    elem_classes=["export-file"],
+                )
+
+                # ── Q&A event ────────────────────────────────────────────────
 
                 qa_event = ask_btn.click(
                     fn=qa_handler,
-                    inputs=[video_url_qa, question_input, session_state, qa_prompt_input],
-                    outputs=[status_qa, chatbot, qa_progress, session_state],
+                    inputs=[
+                        video_url_qa,
+                        question_input,
+                        session_state,
+                        qa_prompt_input,
+                    ],
+                    outputs=[
+                        status_qa,
+                        chatbot,
+                        qa_progress,
+                        session_state,
+                    ],
                     show_progress="full",
                 )
-                cancel_qa_btn.click(fn=None, inputs=None, outputs=None, cancels=[qa_event])
+
+                cancel_qa_btn.click(
+                    fn=None,
+                    inputs=None,
+                    outputs=None,
+                    cancels=[qa_event],
+                )
 
                 export_chat_btn.click(
                     fn=handle_export_chat,
                     inputs=[session_state],
                     outputs=[chat_file],
                 )
+
 
             # ── Tab 3: Settings & Cache ──────────────────────────────────────
             with gr.TabItem("⚙️ Settings & Cache"):

@@ -3558,70 +3558,273 @@ def _make_qa_handler(runtime: RuntimeDeps):
     return answer_question_gradio
 
 def _make_cross_video_qa_handler(runtime: RuntimeDeps):
-    """Factory for cross-video Q&A with explicit index validation logging."""
-    def cross_video_qa_gradio(selected_videos: List[str], question: str) -> Generator:
+    """Factory for cross-video Q&A with correct Qdrant index validation.
+
+    Each Qdrant collection is identified by:
+        video_id + RETRIEVAL_CONFIG_HASH + transcript_hash
+
+    The transcript_hash is loaded from the video's chunks.json metadata,
+    ensuring that index validation uses the same collection name as
+    load_vector_stores_for_videos() and cross_video_hybrid_search().
+    """
+
+    def cross_video_qa_gradio(
+        selected_videos: Optional[List[str]],
+        question: Optional[str],
+    ) -> Generator[Tuple[str, str, int], None, None]:
+
+        # ── 1. Input validation ──────────────────────────────────────────
+
+        selected_videos = list(dict.fromkeys(
+            vid.strip()
+            for vid in (selected_videos or [])
+            if isinstance(vid, str) and vid.strip()
+        ))
+
+        question = (question or "").strip()
+
         if not selected_videos:
             yield "❌ Please select at least one video.", "", 0
             return
-        if not question.strip():
+
+        if not question:
             yield "❌ Please provide a question.", "", 0
             return
 
-        logger.info("Cross-video QA triggered: videos=%s, question='%s...'", selected_videos, question[:50])
-        yield "🔎 Checking retrieval indexes...", "", 5
-        missing = []
-        for vid in selected_videos:
-            has_index = False
-            
-            # ── Qdrant Check ─────────────────────────────────────────────────
-            if QDRANT_AVAILABLE:
-                try:
-                    client = get_qdrant_client()
-                    # Use helper to include RETRIEVAL_CONFIG_HASH suffix
-                    if client.collection_exists(qdrant_collection_name(vid)):
-                        has_index = True
-                        logger.info("✅ Qdrant index found for %s", vid)
-                except Exception as e:
-                    logger.warning("Qdrant check failed for %s: %s", vid, e)
-                    
-            if not has_index:
-                missing.append(vid)
-
-        if missing:
-            logger.warning("Missing retrieval indexes for: %s", missing)
+        if not QDRANT_AVAILABLE:
+            logger.error("Qdrant dependencies are unavailable.")
             yield (
-                f"⚠️ {len(missing)}/{len(selected_videos)} videos lack indexes. Missing: {', '.join(missing)}",
-                "", 0
+                "❌ Qdrant dependencies are unavailable. "
+                "Install qdrant-client and langchain-qdrant.",
+                "",
+                0,
             )
             return
 
-        yield "🔎 Searching across selected videos...", "", 20
+        logger.info(
+            "Cross-video QA triggered: videos=%s, question='%s...'",
+            selected_videos,
+            question[:50],
+        )
+
+        yield "🔎 Checking retrieval indexes...", "", 5
+
+        # ── 2. Initialize Qdrant client ───────────────────────────────────
+
         try:
-            with log_time("cross-video hybrid search pipeline"):
-                docs = cross_video_hybrid_search(
-                    question=question, video_ids=selected_videos, embeddings=runtime.embeddings
+            client = get_qdrant_client()
+
+        except Exception as exc:
+            logger.exception("Failed to initialize Qdrant client.")
+
+            yield (
+                f"❌ Unable to access Qdrant: {exc}",
+                "",
+                0,
+            )
+            return
+
+        # ── 3. Validate retrieval indexes ─────────────────────────────────
+
+        missing = []
+
+        for vid in selected_videos:
+
+            # Find the latest retrieval cache directory for this video.
+            # The helper already filters by RETRIEVAL_CONFIG_HASH.
+            cache_dir = _find_retrieval_cache_dir(vid)
+
+            if cache_dir is None:
+                logger.warning(
+                    "No retrieval cache found for video %s.",
+                    vid,
                 )
-                
+                missing.append(vid)
+                continue
+
+            # Load metadata containing the transcript hash.
+            chunks_path = cache_dir / "chunks.json"
+            metadata = read_json(chunks_path)
+
+            if not isinstance(metadata, dict):
+                logger.warning(
+                    "Missing or invalid chunks.json for video %s.",
+                    vid,
+                )
+                missing.append(vid)
+                continue
+
+            transcript_hash = str(
+                metadata.get("transcript_hash") or ""
+            ).strip()
+
+            if not transcript_hash:
+                logger.warning(
+                    "Missing transcript_hash in retrieval metadata for %s.",
+                    vid,
+                )
+                missing.append(vid)
+                continue
+
+            # Verify that the metadata points to the exact cache directory
+            # expected for this video, transcript and retrieval configuration.
+            expected_cache_dir = retrieval_record_path(
+                vid,
+                transcript_hash,
+            )
+
+            if cache_dir != expected_cache_dir:
+                logger.warning(
+                    "Retrieval cache metadata mismatch for %s: %s != %s",
+                    vid,
+                    cache_dir,
+                    expected_cache_dir,
+                )
+                missing.append(vid)
+                continue
+
+            # Verify that usable retrieval chunks are available.
+            cached_chunks = load_cached_chunks(
+                vid,
+                transcript_hash,
+            )
+
+            if not cached_chunks:
+                logger.warning(
+                    "No valid retrieval chunks found for video %s.",
+                    vid,
+                )
+                missing.append(vid)
+                continue
+
+            # IMPORTANT:
+            # qdrant_collection_name requires BOTH video_id and transcript_hash.
+            # This generates the same collection name used when indexing videos.
+            collection_name = qdrant_collection_name(
+                vid,
+                transcript_hash,
+            )
+
+            # Check whether the corresponding Qdrant collection exists.
+            try:
+                if client.collection_exists(collection_name):
+                    logger.info(
+                        "✅ Qdrant index found for %s: %s",
+                        vid,
+                        collection_name,
+                    )
+                else:
+                    logger.warning(
+                        "Qdrant collection missing for %s: %s",
+                        vid,
+                        collection_name,
+                    )
+                    missing.append(vid)
+
+            except Exception as exc:
+                logger.warning(
+                    "Qdrant collection check failed for %s: %s",
+                    vid,
+                    exc,
+                )
+                missing.append(vid)
+
+        # ── 4. Handle missing indexes ────────────────────────────────────
+
+        if missing:
+            logger.warning(
+                "Missing retrieval indexes for: %s",
+                missing,
+            )
+
+            yield (
+                f"⚠️ {len(missing)}/{len(selected_videos)} videos "
+                f"lack valid retrieval indexes. "
+                f"Missing: {', '.join(missing)}",
+                "",
+                0,
+            )
+            return
+
+        # ── 5. Execute cross-video hybrid search ──────────────────────────
+
+        yield "🔎 Searching across selected videos...", "", 20
+
+        try:
+
+            with log_time("cross-video hybrid search pipeline"):
+
+                docs = cross_video_hybrid_search(
+                    question=question,
+                    video_ids=selected_videos,
+                    embeddings=runtime.embeddings,
+                )
+
             if not docs:
-                logger.warning("Cross-video search returned 0 results.")
-                yield "✅ Search complete.", "No relevant evidence found across selected videos.", 100
+                logger.warning(
+                    "Cross-video search returned 0 results."
+                )
+
+                yield (
+                    "✅ Search complete.",
+                    "No relevant evidence found across selected videos.",
+                    100,
+                )
                 return
 
+            # ── 6. Build context and source references ────────────────────
+
             with log_time("cross-video context building"):
-                context, source_lookup = build_context_with_sources(docs, video_id="multi")
-            
+
+                context, source_lookup = build_context_with_sources(
+                    docs,
+                    video_id="multi",
+                )
+
+            # ── 7. Generate LLM answer ────────────────────────────────────
+
             with log_time("cross-video LLM generation"):
+
                 tpl = get_prompt_template(runtime.qa_chain)
-                raw = run_llm_dynamic(runtime.llm, tpl, {
-                    "context": context, "question": question, "chat_history": "None"
-                })
-            rendered = render_clickable_answer(raw, source_lookup)
-            logger.info("Cross-video QA successful. Answer length: %d chars", len(rendered))
-            yield "✅ Answer ready.", rendered, 100
-            
+
+                raw = run_llm_dynamic(
+                    runtime.llm,
+                    tpl,
+                    {
+                        "context": context,
+                        "question": question,
+                        "chat_history": "None",
+                    },
+                )
+
+            # ── 8. Render clickable YouTube citations ─────────────────────
+
+            rendered = render_clickable_answer(
+                raw,
+                source_lookup,
+            )
+
+            logger.info(
+                "Cross-video QA successful. Answer length: %d chars.",
+                len(rendered),
+            )
+
+            yield (
+                "✅ Answer ready.",
+                rendered,
+                100,
+            )
+
         except Exception as exc:
+
             logger.exception("Cross-video QA error")
-            yield f"❌ Error: {exc}", "", 0
+
+            yield (
+                f"❌ Error: {exc}",
+                "",
+                0,
+            )
+
     return cross_video_qa_gradio
 
 

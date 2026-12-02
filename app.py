@@ -29,6 +29,7 @@ import sqlite3
 import tempfile
 import time
 import threading
+import uuid
 import wave
 
 from contextlib import contextmanager
@@ -190,8 +191,8 @@ class AppConfig:
     qdrant_path: str = "cache/qdrant_db"  # local persistence path
 
     whisper_model_size: str = "large-v3"   # "small", "medium", "large-v3"
-    whisper_device: str = "cpu"         # "cpu" or "cuda"
-    whisper_compute_type: str = "int8"  # "int8" or "float16"
+    whisper_device: str = "cuda"         # "cpu" or "cuda"
+    whisper_compute_type: str = "float16"  # "int8" or "float16"
     whisper_language: Optional[str] = None
     whisper_beam_size: int = 5          # usually 1-5  speed-quality
     whisper_vad_filter: bool = True    # quality: True, speed: False
@@ -1866,6 +1867,11 @@ def get_or_create_chunks(state: SessionState, runtime: RuntimeDeps) -> None:
 
 _qdrant_client_instance = None
 
+# Serializes Qdrant collection validation and rebuilds within this process.
+# RLock is used because build_vector_store() can be called from within
+# get_or_create_vector_store(), which already holds this lock.
+_QDRANT_BUILD_LOCK = threading.RLock()
+
 def get_qdrant_client() -> "QdrantClient":
     """Return a singleton QdrantClient for local disk mode.
 
@@ -1898,6 +1904,121 @@ def qdrant_collection_name(video_id: str, transcript_hash: str) -> str:
     )
 
 
+def _qdrant_point_ids(
+    collection_name: str,
+    metadatas: List[Dict[str, Any]],
+) -> List[str]:
+    """
+    Generate deterministic UUIDs for Qdrant points.
+
+    The same collection and chunk ID always produce the same point ID.
+
+    This makes repeated upserts idempotent:
+    - Existing points are updated instead of duplicated.
+    - Interrupted indexing can safely be retried.
+    - Point IDs remain stable across application restarts.
+    """
+    point_ids = []
+
+    for index, metadata in enumerate(metadatas):
+        chunk_id = metadata.get("chunk_id", index)
+
+        point_id = uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"{collection_name}:{chunk_id}",
+        )
+
+        point_ids.append(str(point_id))
+
+    if len(point_ids) != len(set(point_ids)):
+        raise ValueError(
+            "Duplicate chunk IDs detected. "
+            "Cannot generate unique Qdrant point IDs."
+        )
+
+    return point_ids
+
+
+def qdrant_collection_is_complete(
+    collection_name: str,
+    metadatas: List[Dict[str, Any]],
+) -> bool:
+    """
+    Check whether a Qdrant collection contains exactly the expected points.
+
+    Validation:
+    1. Collection must exist.
+    2. Point count must match the expected chunk count.
+    3. All deterministic point IDs must be present.
+
+    This also detects collections created by the previous implementation,
+    which used randomly generated point IDs.
+
+    Qdrant errors are intentionally propagated. A temporary storage or
+    connection error must not be interpreted as a missing collection.
+    """
+    if not QDRANT_AVAILABLE:
+        raise ImportError(
+            "Install qdrant-client and langchain-qdrant."
+        )
+
+    client = get_qdrant_client()
+
+    if not client.collection_exists(collection_name):
+        return False
+
+    expected_ids = _qdrant_point_ids(
+        collection_name,
+        metadatas,
+    )
+
+    if not expected_ids:
+        return False
+
+    # Verify the exact number of stored points.
+    actual_count = client.count(
+        collection_name=collection_name,
+        exact=True,
+    ).count
+
+    if actual_count != len(expected_ids):
+        logger.warning(
+            "Qdrant collection is incomplete: %s "
+            "(expected=%d, actual=%d)",
+            collection_name,
+            len(expected_ids),
+            actual_count,
+        )
+        return False
+
+    # Verify actual point IDs, not just the collection count.
+    # Batch requests to avoid excessively large retrieve calls.
+    found_ids = set()
+
+    batch_size = 512
+
+    for offset in range(0, len(expected_ids), batch_size):
+        batch_ids = expected_ids[offset:offset + batch_size]
+
+        points = client.retrieve(
+            collection_name=collection_name,
+            ids=batch_ids,
+            with_payload=False,
+            with_vectors=False,
+        )
+
+        found_ids.update(str(point.id) for point in points)
+
+    if found_ids != set(expected_ids):
+        logger.warning(
+            "Qdrant collection contains unexpected or missing point IDs: %s",
+            collection_name,
+        )
+        return False
+
+    return True
+
+
 def build_vector_store(
     texts: List[str],
     metadatas: List[Dict[str, Any]],
@@ -1905,18 +2026,75 @@ def build_vector_store(
     video_id: str,
     transcript_hash: str,
 ) -> Any:
-    """Build Qdrant collection and upsert vectors."""
+    """
+    Build or rebuild a Qdrant collection.
+
+    Existing collections are deleted before rebuilding.
+
+    Deterministic point IDs ensure that even if an indexing operation
+    partially succeeds, subsequent retries cannot create duplicates.
+
+    The collection is verified after insertion before being returned.
+    """
+
     if not QDRANT_AVAILABLE:
-        raise ImportError("Install qdrant-client and langchain-qdrant for Qdrant support.")
+        raise ImportError(
+            "Install qdrant-client and langchain-qdrant for Qdrant support."
+        )
 
-    client = get_qdrant_client()
-    collection_name = qdrant_collection_name(video_id, transcript_hash)
+    if not texts:
+        raise ValueError("Cannot create a Qdrant collection without texts.")
 
-    sample_vec = embeddings.embed_query("dimension check")
-    vector_size = len(sample_vec)
+    if len(texts) != len(metadatas):
+        raise ValueError(
+            f"Texts and metadata count mismatch: "
+            f"{len(texts)} != {len(metadatas)}"
+        )
 
-    if not client.collection_exists(collection_name):
-        logger.info("Creating Qdrant collection %s (dim=%d)", collection_name, vector_size)
+    collection_name = qdrant_collection_name(
+        video_id,
+        transcript_hash,
+    )
+
+    point_ids = _qdrant_point_ids(
+        collection_name,
+        metadatas,
+    )
+
+    with _QDRANT_BUILD_LOCK:
+
+        client = get_qdrant_client()
+
+        # Determine embedding dimensions before modifying the collection.
+        sample_vec = embeddings.embed_query("dimension check")
+
+        if not sample_vec:
+            raise RuntimeError(
+                "Embedding model returned an empty vector."
+            )
+
+        vector_size = len(sample_vec)
+
+        # Remove an existing incomplete or legacy collection.
+        # This also removes randomly generated IDs from previous builds.
+        if client.collection_exists(collection_name):
+
+            logger.warning(
+                "Removing existing Qdrant collection before rebuilding: %s",
+                collection_name,
+            )
+
+            client.delete_collection(
+                collection_name=collection_name,
+            )
+
+        # Create a clean collection.
+        logger.info(
+            "Creating Qdrant collection %s (dimension=%d)",
+            collection_name,
+            vector_size,
+        )
+
         client.create_collection(
             collection_name=collection_name,
             vectors_config=qdrant_models.VectorParams(
@@ -1924,18 +2102,42 @@ def build_vector_store(
                 distance=qdrant_models.Distance.COSINE,
             ),
         )
-    else:
-        logger.info("Reusing existing Qdrant collection %s", collection_name)
 
-    logger.info(f"Initializing QdrantVectorStore for collection: {collection_name}")
-    store = QdrantVectorStore(
-        client=client,
-        collection_name=collection_name,
-        embedding=embeddings,
-    )
-    logger.info(f"Adding {len(texts)} texts to the vector store.")
-    store.add_texts(texts, metadatas=metadatas)
-    return store
+        # Initialize LangChain vector store.
+        store = QdrantVectorStore(
+            client=client,
+            collection_name=collection_name,
+            embedding=embeddings,
+        )
+
+        logger.info(
+            "Adding %d vectors to Qdrant collection %s",
+            len(texts),
+            collection_name,
+        )
+
+        # Deterministic IDs make this operation idempotent.
+        store.add_texts(
+            texts,
+            metadatas=metadatas,
+            ids=point_ids,
+        )
+
+        # Never return an incomplete collection.
+        if not qdrant_collection_is_complete(
+            collection_name,
+            metadatas,
+        ):
+            raise RuntimeError(
+                f"Qdrant collection verification failed: {collection_name}"
+            )
+
+        logger.info(
+            "Qdrant collection successfully built and verified: %s",
+            collection_name,
+        )
+
+        return store
 
 
 def load_vector_store(
@@ -1968,96 +2170,190 @@ def load_vector_store(
         return None
 
 
-def get_or_create_vector_store(state: "SessionState", runtime: RuntimeDeps) -> Any:
-    """Return the Qdrant vector store for the active session.
-
-    Clean design:
-    - Gradio state stays JSON-safe (no Qdrant objects stored inside it)
-    - 3-layer cache: memory (LRU) → disk (chunks.json) → build (Qdrant upsert)
-    - always ensures chunks.json exists for BM25 cross-video search
-
-    Qdrant collections are persisted server-side at CFG.qdrant_path.
-    No local index files are created or loaded.
+def get_or_create_vector_store(
+    state: "SessionState",
+    runtime: RuntimeDeps,
+) -> Any:
     """
+    Return a valid Qdrant vector store for the active session.
+
+    Processing strategy:
+
+    1. In-memory cache.
+    2. Verify an existing Qdrant collection.
+    3. Load a valid collection.
+    4. Rebuild a missing or incomplete collection.
+    5. Verify the rebuilt collection.
+    6. Cache the resulting vector store.
+
+    Collection validation and rebuilding are serialized within
+    this application process.
+    """
+
+    if not QDRANT_AVAILABLE:
+        raise ImportError(
+            "Install qdrant-client and langchain-qdrant."
+        )
+
     if not state.video_id or not state.transcript_hash:
-        raise ValueError("Session missing video_id or transcript_hash.")
+        raise ValueError(
+            "Session missing video_id or transcript_hash."
+        )
 
     if not state.chunks:
-        raise RuntimeError("Cannot build vector store: state.chunks is empty.")
+        raise RuntimeError(
+            "Cannot build vector store: state.chunks is empty."
+        )
 
-    # Qdrant-only cache key: no vector_db_type component
-    cache_key = (state.video_id, state.transcript_hash)
+    cache_key = (
+        state.video_id,
+        state.transcript_hash,
+    )
 
-    # ── 1. In-memory cache ────────────────────────────────────────────────
-    # NO LOCK NEEDED: ThreadSafeLRUCache.get() handles synchronization internally
+    # Fast path: in-memory cache.
     cached = _VECTOR_STORE_CACHE.get(cache_key)
+
     if cached and cached.get("store") is not None:
         logger.info("Vector store cache hit (memory).")
         return cached["store"]
 
-    # ── 2. Ensure chunks.json exists (needed for cross-video BM25) ─────────
-    cache_dir = retrieval_record_path(state.video_id, state.transcript_hash)
-    chunks_path = cache_dir / "chunks.json"
+    # Serialize collection validation and rebuilding.
+    with _QDRANT_BUILD_LOCK:
 
-    if not chunks_path.exists():
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        write_json_atomic(
-            chunks_path,
-            {
-                "video_id": state.video_id,
-                "transcript_hash": state.transcript_hash,
-                "chunks": [chunk.to_dict() for chunk in state.chunks],
-                "retrieval_config_hash": RETRIEVAL_CONFIG_HASH,
-                "retrieval_config": current_retrieval_config(),
-                "saved_at": time.time(),
-            },
-        )
-        logger.info("Chunks metadata saved to %s", chunks_path)
+        # Recheck after acquiring the lock.
+        # Another request might have populated the cache meanwhile.
+        cached = _VECTOR_STORE_CACHE.get(cache_key)
 
-    # ── 3. Disk cache (Qdrant collections are server-side) ─────────────────
-    store = load_vector_store(state.video_id, state.transcript_hash, runtime.embeddings)
-    if store is not None:
-        _VECTOR_STORE_CACHE.put(cache_key, {"store": store, "bm25": None})
-        logger.info("Vector store loaded from Qdrant server.")
-        return store
+        if cached and cached.get("store") is not None:
+            logger.info("Vector store cache hit after lock acquisition.")
+            return cached["store"]
 
-    # ── 4. Build fresh Qdrant collection ───────────────────────────────────
-    logger.info("Building Qdrant vector store from %d chunks...", len(state.chunks))
-    texts = [chunk.text for chunk in state.chunks]
-    metadatas = [
-        {"start": chunk.start, "end": chunk.end, "chunk_id": chunk.chunk_id, "video_id": state.video_id}
-        for chunk in state.chunks
-    ]
-
-    with log_time("Vector store build"):
-        store = build_vector_store(
-            texts=texts,
-            metadatas=metadatas,
-            embeddings=runtime.embeddings,
-            video_id=state.video_id,
-            transcript_hash=state.transcript_hash,
-        )
-
-    # ── 5. Persist (Qdrant persists automatically to server) ───────────────
-    if QDRANT_AVAILABLE:
-        client = get_qdrant_client()
         collection_name = qdrant_collection_name(
             state.video_id,
             state.transcript_hash,
         )
-        if client.collection_exists(collection_name):
-            logger.info(
-                "Qdrant collection persisted: %s at %s",
-                collection_name,
-                (CFG.base_dir / CFG.qdrant_path).resolve(),
-            )
-        else:
-            logger.warning("Qdrant collection missing after build: %s", collection_name)
 
-    # ── 6. Store in memory cache ──────────────────────────────────────────  
-    _VECTOR_STORE_CACHE.put(cache_key, {"store": store, "bm25": None})
-    logger.info("Vector store built and cached in memory.")
-    return store
+        # ── 1. Persist retrieval metadata ─────────────────────────────
+
+        cache_dir = retrieval_record_path(
+            state.video_id,
+            state.transcript_hash,
+        )
+
+        chunks_path = cache_dir / "chunks.json"
+
+        if not chunks_path.exists():
+
+            cache_dir.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            write_json_atomic(
+                chunks_path,
+                {
+                    "video_id": state.video_id,
+                    "transcript_hash": state.transcript_hash,
+                    "chunks": [
+                        chunk.to_dict()
+                        for chunk in state.chunks
+                    ],
+                    "retrieval_config_hash": RETRIEVAL_CONFIG_HASH,
+                    "retrieval_config": current_retrieval_config(),
+                    "saved_at": time.time(),
+                },
+            )
+
+            logger.info(
+                "Retrieval chunks saved to %s",
+                chunks_path,
+            )
+
+        # ── 2. Prepare Qdrant data ────────────────────────────────────
+
+        texts = [
+            chunk.text
+            for chunk in state.chunks
+        ]
+
+        metadatas = [
+            {
+                "start": chunk.start,
+                "end": chunk.end,
+                "chunk_id": chunk.chunk_id,
+                "video_id": state.video_id,
+            }
+            for chunk in state.chunks
+        ]
+
+        # ── 3. Validate existing collection ───────────────────────────
+
+        if qdrant_collection_is_complete(
+            collection_name,
+            metadatas,
+        ):
+
+            logger.info(
+                "Reusing verified Qdrant collection: %s",
+                collection_name,
+            )
+
+            store = load_vector_store(
+                state.video_id,
+                state.transcript_hash,
+                runtime.embeddings,
+            )
+
+            if store is None:
+                raise RuntimeError(
+                    "Qdrant collection passed completeness verification "
+                    "but could not be loaded."
+                )
+
+            _VECTOR_STORE_CACHE.put(
+                cache_key,
+                {
+                    "store": store,
+                    "bm25": None,
+                },
+            )
+
+            return store
+
+        # ── 4. Build or rebuild collection ───────────────────────────
+
+        logger.info(
+            "Building Qdrant collection from %d chunks: %s",
+            len(state.chunks),
+            collection_name,
+        )
+
+        with log_time("Qdrant vector store build"):
+
+            store = build_vector_store(
+                texts=texts,
+                metadatas=metadatas,
+                embeddings=runtime.embeddings,
+                video_id=state.video_id,
+                transcript_hash=state.transcript_hash,
+            )
+
+        # ── 5. Update in-memory cache ─────────────────────────────────
+
+        _VECTOR_STORE_CACHE.put(
+            cache_key,
+            {
+                "store": store,
+                "bm25": None,
+            },
+        )
+
+        logger.info(
+            "Qdrant vector store built, verified and cached: %s",
+            collection_name,
+        )
+
+        return store
 
 # =============================================================================
 # HYBRID SEARCH FUNCTIONS

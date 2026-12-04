@@ -635,12 +635,54 @@ def read_json(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
-def write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
-    """Write JSON atomically to avoid partially written cache records."""
+def write_json_atomic(
+    path: Path,
+    payload: Dict[str, Any],
+) -> None:
+    """Write JSON using a unique temporary file and atomic replacement.
+
+    Temporary files are created in the destination directory so the final
+    os.replace() operation takes place on the same filesystem.
+
+    Unique temporary filenames prevent concurrent writers from interfering
+    with one another.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp_path.replace(path)
+
+    tmp_path: Optional[Path] = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+
+            tmp_path = Path(tmp_file.name)
+
+            json.dump(
+                payload,
+                tmp_file,
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+
+        os.replace(tmp_path, path)
+
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
+
 
 
 # =============================================================================

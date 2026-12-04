@@ -3229,6 +3229,147 @@ def load_cached_diarization(video_id: str, transcript_hash: str) -> Optional[Lis
     return speakers if isinstance(speakers, list) else None
 
 
+def strip_json_code_fence(raw: str) -> str:
+    """Remove optional Markdown JSON code fences from an LLM response.
+
+    Supports both:
+        ```json
+        [...]
+        ```
+
+    And:
+        [...]
+    """
+    if not isinstance(raw, str):
+        raise TypeError("LLM response must be a string.")
+
+    cleaned = raw.strip()
+
+    match = re.fullmatch(
+        r"```(?:json)?[ \t]*(?:\r?\n)?(.*?)(?:\r?\n)?```",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    return match.group(1).strip() if match else cleaned
+
+
+def parse_non_negative_index(
+    value: Any,
+    field_name: str,
+) -> int:
+    """Convert an LLM-generated value into a non-negative integer.
+
+    Accepts integers and strings containing decimal digits.
+    Explicitly rejects booleans, floats, negative values and other types.
+    """
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{field_name} must be a non-negative integer."
+        )
+
+    if isinstance(value, int):
+        result = value
+
+    elif isinstance(value, str) and re.fullmatch(
+        r"[0-9]+",
+        value.strip(),
+    ):
+        result = int(value.strip())
+
+    else:
+        raise ValueError(
+            f"{field_name} must be a non-negative integer."
+        )
+
+    if result < 0:
+        raise ValueError(
+            f"{field_name} cannot be negative."
+        )
+
+    return result
+
+
+
+def parse_diarization_response(
+    raw: str,
+    expected_turns: int,
+    max_speakers: int,
+) -> List[str]:
+    """Parse and validate LLM-generated speaker assignments.
+
+    Ensures:
+    - The response contains valid JSON.
+    - Every turn has exactly one speaker assignment.
+    - Turn indices are unique and within bounds.
+    - Speaker labels follow the configured naming convention.
+    - The number of distinct speakers does not exceed max_speakers.
+    """
+    if expected_turns < 1:
+        raise ValueError("Expected turn count must be positive.")
+
+    if max_speakers < 1:
+        raise ValueError("Maximum speaker count must be positive.")
+
+    payload = json.loads(strip_json_code_fence(raw))
+
+    if not isinstance(payload, list):
+        raise ValueError("Diarization response must be a JSON list.")
+
+    if len(payload) != expected_turns:
+        raise ValueError(
+            f"Expected {expected_turns} speaker assignments, "
+            f"received {len(payload)}."
+        )
+
+    allowed_speakers = {
+        f"Speaker {index}"
+        for index in range(1, max_speakers + 1)
+    }
+
+    labels_by_turn: Dict[int, str] = {}
+
+    for item in payload:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid diarization entry.")
+
+        turn_idx = parse_non_negative_index(
+            item.get("turn_idx"),
+            "turn_idx",
+        )
+
+        speaker = item.get("speaker")
+
+        if not isinstance(speaker, str) or speaker not in allowed_speakers:
+            raise ValueError(
+                f"Invalid speaker label: {speaker!r}"
+            )
+
+        if turn_idx >= expected_turns:
+            raise ValueError(
+                f"Turn index {turn_idx} exceeds expected turn count."
+            )
+
+        if turn_idx in labels_by_turn:
+            raise ValueError(
+                f"Duplicate turn index: {turn_idx}"
+            )
+
+        labels_by_turn[turn_idx] = speaker
+
+    if len(labels_by_turn) != expected_turns:
+        raise ValueError(
+            "Diarization response does not cover every turn."
+        )
+
+    return [
+        labels_by_turn[index]
+        for index in range(expected_turns)
+    ]
+
+
+
+
 def diarize_transcript_llm(
     segments: List[TranscriptSegment],
     runtime: RuntimeDeps,  # ← Changed from `llm: Ollama` to `runtime: RuntimeDeps`
@@ -3329,57 +3470,54 @@ def diarize_transcript_llm(
                     inputs={"turns": "\n".join(turn_lines)},
                 )
             
-            # Strip markdown code blocks if LLM wraps JSON
-            cleaned = re.sub(r"```json\s*|\s*```", "", raw_response.strip())
-            
-            # Parse JSON with fallback for malformed responses
+            # ── 4. Validate LLM response ──────────────────────────────────────
             try:
-                labels = json.loads(cleaned)
-            except json.JSONDecodeError as e:
-                logger.warning("LLM returned malformed JSON for diarization: %s. Response: %s", e, cleaned[:200])
-                return ["Unknown"] * len(segments)
-            
-            # Validate structure: must be list of dicts with required keys
-            if not isinstance(labels, list) or not all(
-                isinstance(item, dict) and "turn_idx" in item and "speaker" in item
-                for item in labels
-            ):
-                logger.warning("LLM diarization response has invalid structure: %s", labels)
-                return ["Unknown"] * len(segments)
-            
-            logger.debug("LLM assigned %d speaker labels to %d turns.", len(labels), len(turns))
+                turn_labels = parse_diarization_response(
+                    raw_response,
+                    expected_turns=len(turns),
+                    max_speakers=CFG.diarization_max_speakers,
+                )
 
-            # ── 4. Map labels back to individual segments ──────────────────────
-            # Initialize all segments as "Unknown", then fill in labeled ranges
+            except (TypeError, ValueError, KeyError) as exc:
+                logger.warning(
+                    "Invalid LLM diarization response: %s",
+                    exc,
+                )
+                return ["Unknown"] * len(segments)
+
+            logger.debug(
+                "LLM assigned %d speaker labels to %d turns.",
+                len(turn_labels),
+                len(turns),
+            )
+
+            # ── 5. Map speaker labels back to transcript segments ─────────────
             seg_speakers = ["Unknown"] * len(segments)
-            
-            for item in labels:
-                try:
-                    t_idx = int(item["turn_idx"])
-                    speaker_label = str(item["speaker"]).strip()
-                    
-                    if 0 <= t_idx < len(turns):
-                        turn = turns[t_idx]
-                        start_seg, end_seg = turn["start_idx"], turn["end_idx"]
-                        
-                        # Assign label to all segments in this turn
-                        for seg_idx in range(start_seg, end_seg + 1):
-                            if 0 <= seg_idx < len(segments):
-                                seg_speakers[seg_idx] = speaker_label
-                                
-                except (KeyError, ValueError, TypeError) as e:
-                    logger.debug("Skipping malformed label item %s: %s", item, e)
-                    continue
-            
-            # Log summary statistics
-            unique_speakers = set(s for s in seg_speakers if s != "Unknown")
+
+            for turn_idx, speaker_label in enumerate(turn_labels):
+                turn = turns[turn_idx]
+
+                for segment_idx in range(
+                    turn["start_idx"],
+                    turn["end_idx"] + 1,
+                ):
+                    seg_speakers[segment_idx] = speaker_label
+
+            # ── 6. Log diarization results ────────────────────────────────────
+            unique_speakers = {
+                speaker
+                for speaker in seg_speakers
+                if speaker != "Unknown"
+            }
+
             logger.info(
-                "Diarization complete: %d segments labeled with %d unique speakers: %s",
+                "Diarization complete: %d segments labeled "
+                "with %d unique speakers: %s",
                 len(seg_speakers),
                 len(unique_speakers),
                 sorted(unique_speakers),
             )
-            
+
             return seg_speakers
             
         except Exception as exc:
@@ -3614,6 +3752,83 @@ def render_clickable_answer(
 # Chapter Generation & Cache Functions
 # =============================================================================
 
+def parse_chapter_response(
+    raw: str,
+    chunk_segments: List[TranscriptSegment],
+) -> List[Dict[str, Any]]:
+    """Parse and validate LLM-generated chapters.
+
+    Requires complete, contiguous coverage of the supplied segment window.
+    """
+    if not chunk_segments:
+        return []
+
+    chapters = json.loads(strip_json_code_fence(raw))
+
+    if not isinstance(chapters, list) or not chapters:
+        raise ValueError("LLM chapter response must be a non-empty JSON list.")
+
+    validated = []
+    expected_start = 0
+
+    for chapter_number, chapter in enumerate(chapters, start=1):
+
+        if not isinstance(chapter, dict):
+            raise ValueError(
+                f"Chapter {chapter_number} must be a JSON object."
+            )
+
+        title = chapter.get("title")
+
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError(
+                f"Chapter {chapter_number} has an invalid title."
+            )
+
+        start_idx = parse_non_negative_index(
+            chapter.get("start_idx"),
+            "start_idx",
+        )
+
+        end_idx = parse_non_negative_index(
+            chapter.get("end_idx"),
+            "end_idx",
+        )
+
+        if start_idx != expected_start:
+            raise ValueError(
+                f"Chapter {chapter_number} starts at {start_idx}, "
+                f"but {expected_start} was expected. "
+                "Chapter coverage contains a gap or overlap."
+            )
+
+        if end_idx < start_idx:
+            raise ValueError(
+                f"Chapter {chapter_number} has an invalid index range."
+            )
+
+        if end_idx >= len(chunk_segments):
+            raise ValueError(
+                f"Chapter {chapter_number} exceeds the segment boundaries."
+            )
+
+        validated.append({
+            "title": " ".join(title.split()),
+            "start": chunk_segments[start_idx].start,
+            "end": chunk_segments[end_idx].end,
+        })
+
+        expected_start = end_idx + 1
+
+    if expected_start != len(chunk_segments):
+        raise ValueError(
+            "Chapter output does not cover all transcript segments."
+        )
+
+    return validated
+
+
+
 def generate_chapters(
     segments: List[TranscriptSegment], runtime: RuntimeDeps
 ) -> List[Dict[str, Any]]:
@@ -3674,19 +3889,9 @@ def generate_chapters(
                 response = runtime.chapter_chain.invoke({"segments": prompt_text})
                 raw = response.content if hasattr(response, "content") else str(response).strip()
 
-            # Strip markdown code blocks if LLM wraps JSON
-            raw = re.sub(r"```json\s*|\s*```", "", raw.strip())
-            chapters = json.loads(raw)
-
-            # Validate & map to globally accurate timestamps
-            for ch in chapters:
-                s_idx, e_idx = int(ch["start_idx"]), int(ch["end_idx"])
-                if 0 <= s_idx <= e_idx < len(chunk_segs):
-                    all_chapters.append({
-                        "title": str(ch["title"]),
-                        "start": chunk_segs[s_idx].start,
-                        "end": chunk_segs[e_idx].end,
-                    })
+            all_chapters.extend(
+                parse_chapter_response(raw, chunk_segs)
+            )
         except Exception as exc:
             logger.warning("Chapter generation failed for chunk %d: %s. Skipping.", chunk_idx, exc)
 

@@ -38,6 +38,7 @@ from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Generator, Iterable, List, NamedTuple, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 import gradio as gr
 import numpy as np
@@ -481,19 +482,84 @@ def build_youtube_time_url(video_id: str, start_seconds: float) -> str:
     return f"https://www.youtube.com/watch?v={video_id}&t={max(0, int(start_seconds))}s"
 
 
+YOUTUBE_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+}
+
+YOUTUBE_VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
 @lru_cache(maxsize=128)
 def get_video_id(url: str) -> Optional[str]:
-    """Extract a YouTube video id from common URL shapes."""
-    patterns = [
-        r"v=([a-zA-Z0-9_-]{11})",
-        r"youtu\.be/([a-zA-Z0-9_-]{11})",
-        r"shorts/([a-zA-Z0-9_-]{11})",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, url)
-        if match:
-            return match.group(1)
-    return None 
+    """Extract a video ID from a supported YouTube URL.
+
+    Supported formats:
+    - youtube.com/watch?v=VIDEO_ID
+    - youtu.be/VIDEO_ID
+    - youtube.com/shorts/VIDEO_ID
+    - youtube.com/embed/VIDEO_ID
+    - youtube.com/live/VIDEO_ID
+    - youtube-nocookie.com/embed/VIDEO_ID
+
+    Unsupported domains, schemes and malformed video IDs return None.
+    """
+    if not isinstance(url, str) or not url.strip():
+        return None
+
+    try:
+        parsed = urlsplit(url.strip())
+
+        if parsed.scheme not in {"https", "http"}:
+            return None
+
+        if parsed.username or parsed.password:
+            return None
+
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+
+        if hostname not in YOUTUBE_HOSTS:
+            return None
+
+        if parsed.port not in (None, 80, 443):
+            return None
+
+    except ValueError:
+        return None
+
+    video_id = None
+
+    if hostname == "youtu.be":
+        video_id = parsed.path.strip("/").split("/", 1)[0]
+
+    else:
+        query_params = parse_qs(parsed.query)
+        video_id = next(
+            iter(query_params.get("v", [])),
+            None,
+        )
+
+        if not video_id:
+            match = re.match(
+                r"^/(?:shorts|embed|live|v)/([^/]+)",
+                parsed.path,
+            )
+
+            if match:
+                video_id = match.group(1)
+
+    if not video_id:
+        return None
+
+    if not YOUTUBE_VIDEO_ID_PATTERN.fullmatch(video_id):
+        return None
+
+    return video_id
 
 
 def require_video_id(video_url: str) -> str:

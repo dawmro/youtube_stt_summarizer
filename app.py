@@ -55,7 +55,6 @@ from langchain_core.runnables import RunnableSequence
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from faster_whisper import WhisperModel
-from faster_whisper.audio import decode_audio
 
 try:
     from langchain_qdrant import Qdrant, QdrantVectorStore 
@@ -82,6 +81,12 @@ else:
     _PYANNOTE_IMPORT_ERROR = None
 
 
+try:
+    from pyannote.audio.pipelines.utils.hook import ProgressHook
+except ImportError:
+    ProgressHook = None
+
+
 load_dotenv()
 
 
@@ -105,6 +110,26 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger(__name__)
+
+
+logger.info(
+    "PyTorch diagnostics: version=%s, compiled_cuda=%s, "
+    "cuda_available=%s",
+    torch.__version__,
+    torch.version.cuda,
+    torch.cuda.is_available(),
+)
+
+if torch.cuda.is_available():
+    logger.info(
+        "CUDA device: %s | GPU memory: %.2f GB",
+        torch.cuda.get_device_name(0),
+        torch.cuda.get_device_properties(0).total_memory / 1024**3,
+    )
+else:
+    logger.warning(
+        "CUDA unavailable. Pyannote will execute on CPU."
+    )
 
 
 # =============================================================================
@@ -3556,14 +3581,74 @@ def diarize_audio_acoustic(
     )
 
     try:
-        infer_start = time.perf_counter()
-        diarization = pipeline(
-            str(wav_path),
-            min_speakers=1,
-            max_speakers=max_speakers
+        # ── 1. Validate and inspect audio file ────────────────────────────
+        if not wav_path.is_file():
+            raise FileNotFoundError(
+                f"Audio file not found: {wav_path}"
+            )
+
+        with wave.open(str(wav_path), "rb") as wf:
+            sample_rate = wf.getframerate()
+            channels = wf.getnchannels()
+            sample_width = wf.getsampwidth()
+            duration = wf.getnframes() / sample_rate
+
+        logger.info(
+            "Pyannote input: duration=%.2fs, sample_rate=%d, "
+            "channels=%d, sample_width=%d bytes, size=%d bytes",
+            duration,
+            sample_rate,
+            channels,
+            sample_width,
+            wav_path.stat().st_size,
         )
+
+        if duration <= 0:
+            raise ValueError("Audio file has zero duration.")
+
+        # ── 2. Run acoustic inference ────────────────────────────────────
+        infer_start = time.perf_counter()
+
+        # Synchronize CUDA before measuring execution time.
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+        if ProgressHook is not None:
+
+            logger.info(
+                "Starting pyannote inference with progress monitoring."
+            )
+
+            with ProgressHook() as hook:
+                diarization = pipeline(
+                    str(wav_path),
+                    min_speakers=1,
+                    max_speakers=max_speakers,
+                    hook=hook,
+                )
+
+        else:
+
+            logger.warning(
+                "Pyannote ProgressHook unavailable. "
+                "Running inference without progress monitoring."
+            )
+
+            diarization = pipeline(
+                str(wav_path),
+                min_speakers=1,
+                max_speakers=max_speakers,
+            )
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
         infer_time = time.perf_counter() - infer_start
-        logger.info("✓ Inference complete in %.2fs", infer_time)
+
+        logger.info(
+            "Pyannote inference completed successfully in %.2fs",
+            infer_time,
+        )
 
         tracks = sorted(
             diarization.itertracks(yield_label=True),

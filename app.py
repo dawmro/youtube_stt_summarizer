@@ -1154,25 +1154,64 @@ JSON:""",
 def load_cached_transcript(
     video_id: str,
 ) -> Optional[Tuple[str, List[TranscriptSegment], str]]:
-    """Load transcript from SQLite when STT config hash matches."""
+    """Load a valid transcript from SQLite.
+
+    Invalid or corrupted cache records are treated as cache misses.
+    """
     with get_db() as conn:
         row = conn.execute(
-            "SELECT transcript, transcript_hash, segments_json FROM transcripts "
-            "WHERE video_id = ? AND stt_config_hash = ?",
-            (video_id, STT_CONFIG_HASH)
+            """
+            SELECT transcript, transcript_hash, segments_json
+            FROM transcripts
+            WHERE video_id = ? AND stt_config_hash = ?
+            """,
+            (video_id, STT_CONFIG_HASH),
         ).fetchone()
+
     if not row:
         return None
-    
-    # Safely deserialize segment list; skip corrupted records gracefully
+
     try:
+        transcript = row["transcript"]
+        transcript_hash_value = row["transcript_hash"]
+
+        if not isinstance(transcript, str) or not transcript.strip():
+            raise ValueError("Cached transcript is empty or invalid.")
+
+        if not isinstance(transcript_hash_value, str):
+            raise ValueError("Cached transcript hash is invalid.")
+
         segments_data = json.loads(row["segments_json"])
-        segments = [TranscriptSegment.from_dict(s) for s in segments_data if isinstance(s, dict)]
-    except (json.JSONDecodeError, KeyError):
-        logger.warning("Corrupted segments_json for %s — treating as cache miss.", video_id)
+
+        if not isinstance(segments_data, list) or not segments_data:
+            raise ValueError("Cached segments must be a non-empty list.")
+
+        if not all(isinstance(item, dict) for item in segments_data):
+            raise ValueError("Cached segments contain invalid records.")
+
+        segments = [
+            TranscriptSegment.from_dict(item)
+            for item in segments_data
+        ]
+
+        if not segments:
+            raise ValueError("No valid transcript segments found.")
+
+    except (
+        json.JSONDecodeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ) as exc:
+        logger.warning(
+            "Invalid transcript cache for %s: %s. Treating as cache miss.",
+            video_id,
+            exc,
+        )
         return None
-        
-    return row["transcript"], segments, row["transcript_hash"]
+
+    return transcript, segments, transcript_hash_value
 
 
 def save_transcript(
@@ -3674,13 +3713,72 @@ def save_chapters(video_id: str, transcript_hash: str, chapters: List[Dict]) -> 
             (video_id, transcript_hash, json.dumps(chapters), time.time())
         )
 
-def load_cached_chapters(video_id: str, transcript_hash: str) -> Optional[List[Dict]]:
+def load_cached_chapters(
+    video_id: str,
+    transcript_hash: str,
+) -> Optional[List[Dict[str, Any]]]:
+    """Load and validate cached chapter records."""
     with get_db() as conn:
         row = conn.execute(
-            "SELECT chapters_json FROM chapters WHERE video_id = ? AND transcript_hash = ? ORDER BY saved_at DESC LIMIT 1",
-            (video_id, transcript_hash)
+            """
+            SELECT chapters_json
+            FROM chapters
+            WHERE video_id = ? AND transcript_hash = ?
+            ORDER BY saved_at DESC
+            LIMIT 1
+            """,
+            (video_id, transcript_hash),
         ).fetchone()
-    return json.loads(row["chapters_json"]) if row else None
+
+    if not row:
+        return None
+
+    try:
+        raw_chapters = json.loads(row["chapters_json"])
+
+        if not isinstance(raw_chapters, list) or not raw_chapters:
+            raise ValueError("Chapter cache must contain a non-empty list.")
+
+        validated_chapters = []
+
+        for chapter in raw_chapters:
+            if not isinstance(chapter, dict):
+                raise ValueError("Invalid chapter record.")
+
+            title = chapter.get("title")
+            start = float(chapter["start"])
+            end = float(chapter["end"])
+
+            if not isinstance(title, str) or not title.strip():
+                raise ValueError("Chapter title is missing.")
+
+            if not math.isfinite(start) or not math.isfinite(end):
+                raise ValueError("Chapter timestamps must be finite.")
+
+            if start < 0 or end <= start:
+                raise ValueError("Chapter timestamp range is invalid.")
+
+            validated_chapters.append({
+                "title": title.strip(),
+                "start": start,
+                "end": end,
+            })
+
+        return validated_chapters
+
+    except (
+        json.JSONDecodeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ) as exc:
+        logger.warning(
+            "Invalid chapter cache for %s: %s. Treating as cache miss.",
+            video_id,
+            exc,
+        )
+        return None
 
 
 # =============================================================================

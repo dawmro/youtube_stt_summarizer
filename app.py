@@ -448,14 +448,67 @@ def estimate_tokens(text: str) -> int:
     return len(TIKTOKEN_ENC.encode(text))
 
 
-def run_command(cmd: List[str]) -> None:
-    """Execute a subprocess command and raise a readable error if it fails."""
-    logger.info("Running command: %s", " ".join(cmd))
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"Command failed:\nSTDOUT:\n{result.stdout}\n\nSTDERR:\n{result.stderr}"
+def run_command(
+    cmd: List[str],
+    timeout_seconds: float = 3600.0,
+) -> subprocess.CompletedProcess:
+    """Execute an external command with a bounded execution time.
+
+    Args:
+        cmd: Command and arguments passed to subprocess.
+        timeout_seconds: Maximum execution time in seconds.
+
+    Returns:
+        CompletedProcess containing stdout and stderr.
+
+    Raises:
+        ValueError: If the command is empty.
+        TimeoutError: If execution exceeds the configured timeout.
+        RuntimeError: If the process exits with a non-zero status.
+    """
+    if not cmd:
+        raise ValueError("Command cannot be empty.")
+
+    executable = Path(cmd[0]).name
+
+    logger.info("Executing external command: %s", executable)
+
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
         )
+
+    except subprocess.TimeoutExpired as exc:
+        logger.error(
+            "Command %s timed out after %.1f seconds.",
+            executable,
+            timeout_seconds,
+        )
+
+        raise TimeoutError(
+            f"{executable} exceeded the "
+            f"{timeout_seconds:.0f}-second execution limit."
+        ) from exc
+
+    if result.returncode != 0:
+        details = (
+            result.stderr or result.stdout or "No diagnostic output."
+        ).strip()
+
+        # Avoid displaying or logging excessively large error messages.
+        details = details[-4000:]
+
+        raise RuntimeError(
+            f"{executable} failed with exit code "
+            f"{result.returncode}:\n{details}"
+        )
+
+    return result
+
     
 
 def remove_matching_files(directory: Path, prefix: str) -> None:

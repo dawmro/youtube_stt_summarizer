@@ -3606,7 +3606,42 @@ def diarize_audio_acoustic(
         if duration <= 0:
             raise ValueError("Audio file has zero duration.")
 
-        # ── 2. Run acoustic inference ────────────────────────────────────
+
+        # ── 2. Preload audio into memory ─────────────────────────────────
+        # Avoid repeatedly reading audio crops from the original WAV file
+        # during pyannote speaker embedding extraction.
+
+        preload_start = time.perf_counter()
+
+        audio_array = load_pcm16_wav(wav_path)
+
+        # Pyannote expects waveform shape: (channels, samples).
+        # load_pcm16_wav() returns a 1D mono float32 array.
+        waveform = torch.from_numpy(
+            np.ascontiguousarray(audio_array)
+        ).unsqueeze(0)
+
+        audio_input = {
+            "waveform": waveform,
+            "sample_rate": TARGET_SAMPLE_RATE,
+        }
+
+        preload_time = time.perf_counter() - preload_start
+
+        logger.info(
+            "Audio preloaded: shape=%s, dtype=%s, "
+            "sample_rate=%d, duration=%.2fs, time=%.2fs",
+            tuple(waveform.shape),
+            waveform.dtype,
+            TARGET_SAMPLE_RATE,
+            waveform.shape[-1] / TARGET_SAMPLE_RATE,
+            preload_time,
+        )
+
+        # Keep the waveform on CPU.
+        # Pyannote handles moving the required inference chunks to its device.
+
+        # ── 3. Run acoustic inference ───────────────────────────────────
         infer_start = time.perf_counter()
 
         # Synchronize CUDA before measuring execution time.
@@ -3621,7 +3656,7 @@ def diarize_audio_acoustic(
 
             with ProgressHook() as hook:
                 diarization = pipeline(
-                    str(wav_path),
+                    audio_input,
                     min_speakers=1,
                     max_speakers=max_speakers,
                     hook=hook,
@@ -3635,7 +3670,7 @@ def diarize_audio_acoustic(
             )
 
             diarization = pipeline(
-                str(wav_path),
+                audio_input,
                 min_speakers=1,
                 max_speakers=max_speakers,
             )
@@ -3646,8 +3681,10 @@ def diarize_audio_acoustic(
         infer_time = time.perf_counter() - infer_start
 
         logger.info(
-            "Pyannote inference completed successfully in %.2fs",
+            "Pyannote inference completed in %.2fs "
+            "(audio preload: %.2fs).",
             infer_time,
+            preload_time,
         )
 
         tracks = sorted(

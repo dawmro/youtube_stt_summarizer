@@ -303,9 +303,11 @@ CITATION_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])\[?\s*(S\s*\d+(?:\s*,\s*S\s*\d+)*)\s*\]?(?![A-Za-z0-9])"
 )
 
-# Heavy objects like Qdrant stores & BM25 indexes live in process memory.
+# Heavy objects like Qdrant stores & BM25 indexes live in process memory, used by single-video retrieval.
 _VECTOR_STORE_CACHE = ThreadSafeLRUCache(maxsize=16) 
 
+# BM25 indexes built from combinations of selected videos.
+_CROSS_VIDEO_BM25_CACHE = ThreadSafeLRUCache(maxsize=4)
 
 # =============================================================================
 # TOKENIZATION
@@ -3184,36 +3186,132 @@ def _find_retrieval_cache_dir(video_id: str) -> Optional[Path]:
     return candidates[0][1]
 
 
+def cross_video_bm25_cache_key(
+    video_ids: List[str],
+) -> Optional[Tuple[str, str]]:
+    """
+    Generate a deterministic cache key for a cross-video BM25 index.
+
+    The key identifies:
+    - Selected video IDs.
+    - Transcript version of each video.
+    - Retrieval configuration used to create chunks.
+    - BM25 tokenizer and scoring configuration.
+
+    Returns None if no valid retrieval metadata is available.
+    """
+
+    corpus_manifest = []
+
+    # Sort and deduplicate to guarantee deterministic ordering.
+    for video_id in sorted(set(video_ids)):
+
+        cache_dir = _find_retrieval_cache_dir(video_id)
+
+        if cache_dir is None:
+            continue
+
+        chunks_path = cache_dir / "chunks.json"
+        metadata = read_json(chunks_path)
+
+        if not isinstance(metadata, dict):
+            continue
+
+        transcript_hash = str(
+            metadata.get("transcript_hash") or ""
+        ).strip()
+
+        if not transcript_hash:
+            continue
+
+        corpus_manifest.append({
+            "video_id": video_id,
+            "transcript_hash": transcript_hash,
+        })
+
+    if not corpus_manifest:
+        return None
+
+    cache_config = {
+        "videos": corpus_manifest,
+        "retrieval_config_hash": RETRIEVAL_CONFIG_HASH,
+        "bm25_config_hash": BM25_CONFIG_HASH,
+    }
+
+    cache_hash = stable_hash_obj(cache_config)
+
+    return ("cross_video_bm25", cache_hash)
+
+
 def load_chunks_for_videos(video_ids: List[str]) -> List[RetrievalChunk]:
     """Load retrieval chunks for multiple videos from disk cache.
     
     Design Rationale:
+    - Ensures Stable video ordering for BM25 cache reuse. Without deterministic document ordering, 
+      a cached BM25 index could return scores that are subsequently assigned to different transcript chunks.
     - Uses _find_retrieval_cache_dir to bypass brittle hash lookups.
     - Attaches video_id dynamically to each chunk for cross-video context rendering.
     - Gracefully skips videos with missing or corrupted chunk files.
     """
     all_chunks: List[RetrievalChunk] = []
-    for vid in video_ids:
+
+    # Stable video ordering is necessary for BM25 cache reuse.
+    for vid in sorted(set(video_ids)):
+
         cache_dir = _find_retrieval_cache_dir(vid)
+
         if not cache_dir:
-            logger.warning("No retrieval cache found for video %s. Run Summarize/Q&A first.", vid)
+            logger.warning(
+                "No retrieval cache found for video %s.",
+                vid,
+            )
             continue
-            
+
         chunks_path = cache_dir / "chunks.json"
+
         if not chunks_path.exists():
-            logger.warning("chunks.json missing in %s", cache_dir)
+            logger.warning(
+                "chunks.json missing in %s",
+                cache_dir,
+            )
             continue
-            
+
         data = read_json(chunks_path)
-        if data and isinstance(data.get("chunks"), list):
-            chunks = [RetrievalChunk.from_dict(c) for c in data["chunks"]]
-            for c in chunks:
-                if not c.video_id:  # Backfill legacy chunks missing the field
-                    c.video_id = vid
-            all_chunks.extend(chunks)
-            logger.info("Loaded %d chunks for video %s", len(chunks), vid)
-            
-    logger.info("Total cross-video chunks loaded: %d", len(all_chunks))
+
+        if not isinstance(data, dict):
+            continue
+
+        raw_chunks = data.get("chunks")
+
+        if not isinstance(raw_chunks, list):
+            continue
+
+        chunks = [
+            RetrievalChunk.from_dict(item)
+            for item in raw_chunks
+            if isinstance(item, dict)
+        ]
+
+        # Preserve consistent ordering within each video.
+        chunks.sort(key=lambda chunk: chunk.chunk_id)
+
+        for chunk in chunks:
+            if not chunk.video_id:
+                chunk.video_id = vid
+
+        all_chunks.extend(chunks)
+
+        logger.info(
+            "Loaded %d chunks for video %s",
+            len(chunks),
+            vid,
+        )
+
+    logger.info(
+        "Total cross-video chunks loaded: %d",
+        len(all_chunks),
+    )
+
     return all_chunks
 
 
@@ -3299,25 +3397,28 @@ def cross_video_hybrid_search(
     This function performs retrieval in two independent channels:
 
     1) Dense retrieval (Qdrant):
-       - Queries each video's Qdrant collection for semantic similarity.
-       - Retrieves top-N candidates per video.
-       - Uses raw cosine similarity, clamped to [0, 1], so relevance remains
-         comparable across collections using the same embedding model.
+        - Queries each video's Qdrant collection for semantic similarity.
+        - Retrieves top-N candidates per video.
+        - Uses raw cosine similarity, clamped to [0, 1], so relevance remains
+        comparable across collections using the same embedding model.
 
     2) Sparse retrieval (BM25):
-       - Loads all chunks across selected videos.
-       - Builds a BM25 index (lexical search).
-       - Retrieves top-M sparse candidates globally.
+        - Loads all chunks across selected videos.
+        - Generates a deterministic corpus cache key.
+        - Reuses an existing BM25 index when available.
+        - Builds and caches a new index on cache miss.
+        - Retrieves top-M sparse candidates globally.
 
     Then both signals are fused via weighted sum:
 
         fused = alpha * dense_norm + (1 - alpha) * sparse_norm
 
     Performance notes:
-    - BM25 scoring across all chunks is O(total_chunks) and can become expensive.
-      This implementation limits sparse fusion to the top sparse candidates.
-    - Dense search cost scales with number of videos (one Qdrant query per collection).
-    - Qdrant collections are server-side persisted; no local FAISS files involved.
+        - BM25 index construction is cached by corpus and configuration.
+        - BM25 query scoring still evaluates the complete corpus.
+        - Dense search cost scales with the number of selected videos.
+        - Cross-video BM25 indexes are retained in a bounded in-memory LRU cache.
+        - Qdrant collections remain independently persisted.
 
     Parameters:
         question:
@@ -3344,6 +3445,19 @@ def cross_video_hybrid_search(
     """
     if not video_ids:
         logger.warning("Cross-video search called with empty video_ids list.")
+        return []
+    
+    # Ensure deterministic video selection and remove duplicates.
+    video_ids = sorted({
+        vid.strip()
+        for vid in (video_ids or [])
+        if isinstance(vid, str) and vid.strip()
+    })
+    # Empty-list check again ensures that both chunk loading and cache identity use the same video ordering.
+    if not video_ids:
+        logger.warning(
+            "Cross-video search called with empty video_ids list."
+        )
         return []
 
     alpha = max(0.0, min(1.0, float(alpha)))
@@ -3445,8 +3559,67 @@ def cross_video_hybrid_search(
     # BM25 requires scoring the entire corpus, which is O(total_chunks).
     # We still compute full scores but only keep the top-N sparse candidates
     # to reduce fusion work and prevent BM25 from dominating all results.
-    with log_time("build BM25 index"):
-        bm25 = build_bm25_index(all_chunks)
+
+    # Generate a cache key identifying the complete BM25 corpus and its configuration.
+    bm25_cache_key = cross_video_bm25_cache_key(video_ids)
+
+    # Try to retrieve the previously built BM25 index.
+    cached_entry = (
+        _CROSS_VIDEO_BM25_CACHE.get(bm25_cache_key)
+        if bm25_cache_key is not None
+        else None
+    )
+
+    bm25 = None
+
+    # Validate the cached index before reusing it.
+    if cached_entry:
+
+        cached_bm25 = cached_entry.get("bm25")
+
+        if (
+            cached_entry.get("bm25_config_hash") == BM25_CONFIG_HASH
+            and cached_entry.get("chunk_count") == len(all_chunks)
+            and isinstance(cached_bm25, BM25Okapi)
+        ):
+            bm25 = cached_bm25
+
+            logger.info(
+                "Cross-video BM25 cache HIT: videos=%d chunks=%d",
+                len(video_ids),
+                len(all_chunks),
+            )
+
+    # Cache miss: build the index.
+    if bm25 is None:
+
+        logger.info(
+            "Cross-video BM25 cache MISS: videos=%d chunks=%d",
+            len(video_ids),
+            len(all_chunks),
+        )
+
+        with log_time("build cross-video BM25 index"):
+
+            bm25 = build_bm25_index(all_chunks)
+
+        # Save the index for subsequent questions.
+        if bm25_cache_key is not None:
+
+            _CROSS_VIDEO_BM25_CACHE.put(
+                bm25_cache_key,
+                {
+                    "bm25": bm25,
+                    "bm25_config_hash": BM25_CONFIG_HASH,
+                    "chunk_count": len(all_chunks),
+                },
+            )
+
+            logger.info(
+                "Cross-video BM25 index cached: videos=%d chunks=%d",
+                len(video_ids),
+                len(all_chunks),
+            )
 
     query_tokens = tokenize_text(question)
 

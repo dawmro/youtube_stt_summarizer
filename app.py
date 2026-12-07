@@ -29,6 +29,7 @@ import sqlite3
 import tempfile
 import time
 import threading
+import unicodedata
 import uuid
 import wave
 
@@ -172,11 +173,18 @@ class ThreadSafeLRUCache:
                 # Optional: free GPU memory if storing PyTorch objects
                 # if "store" in value: value["store"].cpu() 
 
-    def update_bm25(self, key, bm25_index) -> None:
-        """Atomically update only the BM25 slot for an existing cache entry."""
+    def update_bm25(
+        self,
+        key,
+        bm25_index,
+        config_hash: str,
+    ) -> None:
+        """Atomically update BM25 index and record the configuration used to build it."""
+
         with self._lock:
             if key in self._cache:
                 self._cache[key]["bm25"] = bm25_index
+                self._cache[key]["bm25_config_hash"] = config_hash
                 self._cache.move_to_end(key)
 
     def clear(self) -> None:
@@ -287,7 +295,6 @@ class CachePaths:
 CFG = AppConfig()
 PATHS = CachePaths.from_base_dir(CFG.base_dir)
 DB_PATH = PATHS.root / "app_data.db"
-TIKTOKEN_ENC = tiktoken.get_encoding("cl100k_base")
 
 # Compiled pattern used by render_clickable_answer.
 # Defined at module level so they are compiled once, not per call.
@@ -298,6 +305,90 @@ CITATION_PATTERN = re.compile(
 
 # Heavy objects like Qdrant stores & BM25 indexes live in process memory.
 _VECTOR_STORE_CACHE = ThreadSafeLRUCache(maxsize=16) 
+
+
+# =============================================================================
+# TOKENIZATION
+# =============================================================================
+
+TIKTOKEN_ENCODING_NAME = "cl100k_base"
+
+TIKTOKEN_ENC = tiktoken.get_encoding(TIKTOKEN_ENCODING_NAME)
+
+# Increment this version whenever BM25 tokenization logic changes.
+BM25_TOKENIZER_VERSION = "cl100k_word_bpe_v1"
+
+
+
+# =============================================================================
+# HASHES / CONFIG SNAPSHOTS
+# =============================================================================
+
+def stable_hash_obj(obj: Dict[str, Any]) -> str:
+    """Return a short deterministic hash for config-based cache keys."""
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def text_hash(text: str) -> str:
+    """Return a short deterministic hash for content-based cache keys."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def current_stt_config() -> Dict[str, Any]:
+    return {
+        "whisper_model_size": CFG.whisper_model_size,
+        "whisper_device": CFG.whisper_device,
+        "whisper_compute_type": CFG.whisper_compute_type,
+        "language": CFG.whisper_language,
+        "beam_size": CFG.whisper_beam_size,
+        "vad_filter": CFG.whisper_vad_filter,
+        "condition_on_previous_text": CFG.whisper_condition_on_previous_text,
+        "word_timestamps": CFG.whisper_word_timestamps,
+        "transcript_schema_version": CFG.transcript_schema_version,
+    }
+
+
+def current_summary_config() -> Dict[str, Any]:
+    return {
+        "llm_model": CFG.llm_model,
+        "llm_context_limit": CFG.llm_context_limit,
+        "safety_margin": CFG.safety_margin,
+        "max_transcript_tokens": CFG.max_transcript_tokens,
+        "summary_target_tokens": CFG.summary_target_tokens,
+        "summary_chunk_overlap_tokens": CFG.summary_chunk_overlap_tokens,
+        "summary_prompt_version": CFG.summary_prompt_version,
+    }
+
+
+def current_retrieval_config() -> Dict[str, Any]:
+    """Return config snapshot for retrieval cache key generation.
+    
+    Qdrant-only: no vector_db_type toggle included.
+    """
+    return {
+        "embedding_model": CFG.embedding_model,
+        "semantic_chunk_threshold": CFG.semantic_chunk_threshold,
+        "semantic_chunk_max_chars": CFG.semantic_chunk_max_chars,
+        "retrieval_prompt_version": CFG.retrieval_prompt_version,
+        "retrieval_schema_version": CFG.retrieval_schema_version,
+        "retrieval_top_k": CFG.retrieval_top_k,
+    }
+
+
+def current_bm25_config() -> Dict[str, Any]:
+    """Return configuration snapshot for BM25 index generation."""
+
+    return {
+        "tokenizer_version": BM25_TOKENIZER_VERSION,
+        "tokenizer_encoding": TIKTOKEN_ENCODING_NAME,
+    }
+
+
+STT_CONFIG_HASH = stable_hash_obj(current_stt_config())
+SUMMARY_CONFIG_HASH = stable_hash_obj(current_summary_config())
+RETRIEVAL_CONFIG_HASH = stable_hash_obj(current_retrieval_config())
+BM25_CONFIG_HASH = stable_hash_obj(current_bm25_config())
 
 
 # =============================================================================
@@ -392,66 +483,6 @@ def init_db() -> None:
             );
         """)
 
-
-# =============================================================================
-# HASHES / CONFIG SNAPSHOTS
-# =============================================================================
-
-def stable_hash_obj(obj: Dict[str, Any]) -> str:
-    """Return a short deterministic hash for config-based cache keys."""
-    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-
-def text_hash(text: str) -> str:
-    """Return a short deterministic hash for content-based cache keys."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-
-
-def current_stt_config() -> Dict[str, Any]:
-    return {
-        "whisper_model_size": CFG.whisper_model_size,
-        "whisper_device": CFG.whisper_device,
-        "whisper_compute_type": CFG.whisper_compute_type,
-        "language": CFG.whisper_language,
-        "beam_size": CFG.whisper_beam_size,
-        "vad_filter": CFG.whisper_vad_filter,
-        "condition_on_previous_text": CFG.whisper_condition_on_previous_text,
-        "word_timestamps": CFG.whisper_word_timestamps,
-        "transcript_schema_version": CFG.transcript_schema_version,
-    }
-
-
-def current_summary_config() -> Dict[str, Any]:
-    return {
-        "llm_model": CFG.llm_model,
-        "llm_context_limit": CFG.llm_context_limit,
-        "safety_margin": CFG.safety_margin,
-        "max_transcript_tokens": CFG.max_transcript_tokens,
-        "summary_target_tokens": CFG.summary_target_tokens,
-        "summary_chunk_overlap_tokens": CFG.summary_chunk_overlap_tokens,
-        "summary_prompt_version": CFG.summary_prompt_version,
-    }
-
-
-def current_retrieval_config() -> Dict[str, Any]:
-    """Return config snapshot for retrieval cache key generation.
-    
-    Qdrant-only: no vector_db_type toggle included.
-    """
-    return {
-        "embedding_model": CFG.embedding_model,
-        "semantic_chunk_threshold": CFG.semantic_chunk_threshold,
-        "semantic_chunk_max_chars": CFG.semantic_chunk_max_chars,
-        "retrieval_prompt_version": CFG.retrieval_prompt_version,
-        "retrieval_schema_version": CFG.retrieval_schema_version,
-        "retrieval_top_k": CFG.retrieval_top_k,
-    }
-
-
-STT_CONFIG_HASH = stable_hash_obj(current_stt_config())
-SUMMARY_CONFIG_HASH = stable_hash_obj(current_summary_config())
-RETRIEVAL_CONFIG_HASH = stable_hash_obj(current_retrieval_config())
 
 
 # =============================================================================
@@ -2253,10 +2284,13 @@ class SessionState:
         bm25_idx = None
         
         if video_id and transcript_hash:
-            # Qdrant-only cache key: no vector_db_type component
             cache_key = (video_id, transcript_hash)
             cached = _VECTOR_STORE_CACHE.get(cache_key)
-            if cached:
+
+            if (
+                cached
+                and cached.get("bm25_config_hash") == BM25_CONFIG_HASH
+            ):
                 bm25_idx = cached.get("bm25")
 
         return cls(
@@ -2869,9 +2903,52 @@ class HybridDoc:
     metadata: Dict[str, Any]
 
 
+_BM25_WORD_PATTERN = re.compile(r"\b\w+\b", re.UNICODE)
+
+
 def tokenize_text(text: str) -> List[str]:
-    """Simple lowercase alphanumeric tokenizer for BM25."""
-    return re.findall(r"\b\w+\b", text.lower())
+    """
+    Normalize text and tokenize individual words using cl100k_base BPE.
+
+    Each lexical word is encoded separately to prevent whitespace-dependent
+    BPE token differences.
+
+    Returns:
+        List of string representations of tiktoken token IDs.
+    """
+
+    # 1. Normalize Unicode characters and capitalization.
+    # NFKC normalizes compatible Unicode characters into a consistent representation.
+    # For example, certain visually similar characters can have different underlying Unicode representations.
+    # casefold() performs case normalization.
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+
+    # 2. Extract individual words.
+    # Retain the word-level preprocessing
+    words = _BM25_WORD_PATTERN.findall(normalized)
+
+    # 3. Encode each word into BPE subword tokens.
+    # Each individual word is now passed to the BPE tokenizer.
+    # The disallowed_special=() argument allows special-token-looking text to be processed as ordinary text 
+    # rather than raising an exception.
+    tokens: List[str] = []
+
+    for word in words:
+        token_ids = TIKTOKEN_ENC.encode(
+            word,
+            disallowed_special=(),
+        )
+
+        # Tiktoken returns numerical token IDs.
+        # BM25 needs consistently identifiable terms, not necessarily human-readable words.
+        # Converting the IDs to strings makes them compatible with the existing List[str] interface.
+        # The prefix also identifies the tokenization scheme and avoids accidental mixing with other token types.
+        tokens.extend(
+            f"cl100k_{token_id}"
+            for token_id in token_ids
+        )
+
+    return tokens
 
 
 def build_bm25_index(chunks: List[RetrievalChunk]) -> BM25Okapi:
@@ -4781,7 +4858,7 @@ def _make_qa_handler(runtime: RuntimeDeps):
                 # Sync BM25 back to memory cache (thread-safe)
                 # Qdrant-only cache key: no vector_db_type component
                 cache_key = (state.video_id, state.transcript_hash)
-                _VECTOR_STORE_CACHE.update_bm25(cache_key, updated_bm25)
+                _VECTOR_STORE_CACHE.update_bm25(cache_key, updated_bm25, BM25_CONFIG_HASH,)
 
             if not docs:
                 state.chat_history.append({"role": "user", "content": question})

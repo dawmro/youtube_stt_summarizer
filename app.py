@@ -5100,47 +5100,212 @@ def _make_qa_handler(runtime: RuntimeDeps):
         
     return answer_question_gradio
 
+
+def normalize_cross_video_ids(
+    video_ids: Optional[List[str]],
+) -> List[str]:
+    """
+    Return a deterministic list of unique video IDs.
+
+    Sorting ensures that selecting the same videos in a different
+    order does not create a different conversation identity.
+    """
+
+    return sorted({
+        video_id.strip()
+        for video_id in (video_ids or [])
+        if isinstance(video_id, str) and video_id.strip()
+    })
+
+
+def prepare_cross_video_chat_state(
+    payload: Optional[Dict[str, Any]],
+    selected_video_ids: List[str],
+) -> Dict[str, Any]:
+    """
+    Restore and validate cross-video conversation state.
+
+    Conversation history is retained only when the selected video
+    collection is unchanged.
+
+    Changing the selected videos starts a new conversation.
+    """
+
+    if not isinstance(payload, dict):
+        payload = {}
+
+    previous_video_ids = normalize_cross_video_ids(
+        payload.get("selected_video_ids")
+    )
+
+    # A different video selection represents a different conversation.
+    if previous_video_ids != selected_video_ids:
+        return {
+            "selected_video_ids": list(selected_video_ids),
+            "messages": [],
+        }
+
+    # Restore existing conversation messages.
+    raw_messages = payload.get("messages", [])
+
+    if not isinstance(raw_messages, list):
+        raw_messages = []
+
+    messages = []
+
+    for message in raw_messages:
+
+        if not isinstance(message, dict):
+            continue
+
+        role = message.get("role")
+        content = message.get("content")
+
+        if role not in {"user", "assistant"}:
+            continue
+
+        if not isinstance(content, str):
+            continue
+
+        messages.append({
+            "role": role,
+            "content": content,
+        })
+
+    return {
+        "selected_video_ids": list(selected_video_ids),
+        "messages": messages,
+    }
+
+
+def clear_cross_video_chat(
+    selected_videos: Optional[List[str]],
+) -> Tuple[List, Dict[str, Any]]:
+    """
+    Clear cross-video conversation history.
+
+    Preserve the current video selection as the conversation identity
+    so the next question starts with an empty history.
+    """
+
+    selected_video_ids = normalize_cross_video_ids(
+        selected_videos
+    )
+
+    new_state = {
+        "selected_video_ids": selected_video_ids,
+        "messages": [],
+    }
+
+    return [], new_state
+
+
+def format_cross_video_chat_history(
+    messages: List[Dict[str, str]],
+    max_messages: int = 10,
+) -> str:
+    """
+    Format previous conversation messages for the LLM prompt.
+
+    Only the most recent messages are included to limit context size.
+    The original messages remain intact in Gradio conversation state.
+    """
+
+    if not messages:
+        return "None"
+
+    recent_messages = messages[-max_messages:]
+
+    history_lines = []
+
+    for message in recent_messages:
+
+        role = message["role"].capitalize()
+        content = message["content"]
+
+        # Avoid propagating previous insufficient-context responses
+        # as useful conversation context.
+        if (
+            role == "Assistant"
+            and "don't have enough information" in content.casefold()
+        ):
+            continue
+
+        history_lines.append(f"{role}: {content}")
+
+    return "\n".join(history_lines) if history_lines else "None"
+
+
+
 def _make_cross_video_qa_handler(runtime: RuntimeDeps):
-    """Factory for cross-video Q&A with correct Qdrant index validation.
+    """
+    Factory returning a cross-video Q&A handler.
 
-    Each Qdrant collection is identified by:
-        video_id + RETRIEVAL_CONFIG_HASH + transcript_hash
+    Features:
+    - Independent Gradio conversation state.
+    - Conversation history passed to the LLM.
+    - History reset when selected videos change.
+    - Existing Qdrant collection validation.
+    - Cross-video hybrid retrieval.
+    - Clickable YouTube timestamp citations.
 
-    The transcript_hash is loaded from the video's chunks.json metadata,
-    ensuring that index validation uses the same collection name as
-    load_vector_stores_for_videos() and cross_video_hybrid_search().
+    Generator outputs:
+        (status, chatbot_history, progress, conversation_state)
     """
 
     def cross_video_qa_gradio(
         selected_videos: Optional[List[str]],
         question: Optional[str],
-    ) -> Generator[Tuple[str, str, int], None, None]:
+        conversation_payload: Optional[Dict[str, Any]],
+    ) -> Generator[
+        Tuple[str, List[Dict[str, str]], int, Dict[str, Any]],
+        None,
+        None,
+    ]:
 
-        # ── 1. Input validation ──────────────────────────────────────────
+        # ==============================================================
+        # 1. INPUT VALIDATION AND CONVERSATION RESTORATION
+        # ==============================================================
 
-        selected_videos = list(dict.fromkeys(
-            vid.strip()
-            for vid in (selected_videos or [])
-            if isinstance(vid, str) and vid.strip()
-        ))
+        selected_videos = normalize_cross_video_ids(selected_videos)
 
         question = (question or "").strip()
 
+        # Restore conversation associated with the current video selection.
+        conversation_state = prepare_cross_video_chat_state(
+            conversation_payload,
+            selected_videos,
+        )
+
+        chat_history = conversation_state["messages"]
+
         if not selected_videos:
-            yield "❌ Please select at least one video.", "", 0
+            yield (
+                "❌ Please select at least one video.",
+                chat_history,
+                0,
+                conversation_state,
+            )
             return
 
         if not question:
-            yield "❌ Please provide a question.", "", 0
+            yield (
+                "❌ Please provide a question.",
+                chat_history,
+                0,
+                conversation_state,
+            )
             return
 
         if not QDRANT_AVAILABLE:
             logger.error("Qdrant dependencies are unavailable.")
+
             yield (
                 "❌ Qdrant dependencies are unavailable. "
                 "Install qdrant-client and langchain-qdrant.",
-                "",
+                chat_history,
                 0,
+                conversation_state,
             )
             return
 
@@ -5150,150 +5315,181 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
             question[:50],
         )
 
-        yield "🔎 Checking retrieval indexes...", "", 5
-
-        # ── 2. Initialize Qdrant client ───────────────────────────────────
+        yield (
+            "🔎 Checking retrieval indexes...",
+            chat_history,
+            5,
+            conversation_state,
+        )
 
         try:
-            client = get_qdrant_client()
 
-        except Exception as exc:
-            logger.exception("Failed to initialize Qdrant client.")
+            # ==========================================================
+            # 2. INITIALIZE QDRANT CLIENT
+            # ==========================================================
 
-            yield (
-                f"❌ Unable to access Qdrant: {exc}",
-                "",
-                0,
-            )
-            return
-
-        # ── 3. Validate retrieval indexes ─────────────────────────────────
-
-        missing = []
-
-        for vid in selected_videos:
-
-            # Find the latest retrieval cache directory for this video.
-            # The helper already filters by RETRIEVAL_CONFIG_HASH.
-            cache_dir = _find_retrieval_cache_dir(vid)
-
-            if cache_dir is None:
-                logger.warning(
-                    "No retrieval cache found for video %s.",
-                    vid,
-                )
-                missing.append(vid)
-                continue
-
-            # Load metadata containing the transcript hash.
-            chunks_path = cache_dir / "chunks.json"
-            metadata = read_json(chunks_path)
-
-            if not isinstance(metadata, dict):
-                logger.warning(
-                    "Missing or invalid chunks.json for video %s.",
-                    vid,
-                )
-                missing.append(vid)
-                continue
-
-            transcript_hash = str(
-                metadata.get("transcript_hash") or ""
-            ).strip()
-
-            if not transcript_hash:
-                logger.warning(
-                    "Missing transcript_hash in retrieval metadata for %s.",
-                    vid,
-                )
-                missing.append(vid)
-                continue
-
-            # Verify that the metadata points to the exact cache directory
-            # expected for this video, transcript and retrieval configuration.
-            expected_cache_dir = retrieval_record_path(
-                vid,
-                transcript_hash,
-            )
-
-            if cache_dir != expected_cache_dir:
-                logger.warning(
-                    "Retrieval cache metadata mismatch for %s: %s != %s",
-                    vid,
-                    cache_dir,
-                    expected_cache_dir,
-                )
-                missing.append(vid)
-                continue
-
-            # Verify that usable retrieval chunks are available.
-            cached_chunks = load_cached_chunks(
-                vid,
-                transcript_hash,
-            )
-
-            if not cached_chunks:
-                logger.warning(
-                    "No valid retrieval chunks found for video %s.",
-                    vid,
-                )
-                missing.append(vid)
-                continue
-
-            # IMPORTANT:
-            # qdrant_collection_name requires BOTH video_id and transcript_hash.
-            # This generates the same collection name used when indexing videos.
-            collection_name = qdrant_collection_name(
-                vid,
-                transcript_hash,
-            )
-
-            # Check whether the corresponding Qdrant collection exists.
             try:
-                if client.collection_exists(collection_name):
-                    logger.info(
-                        "✅ Qdrant index found for %s: %s",
-                        vid,
-                        collection_name,
-                    )
-                else:
-                    logger.warning(
-                        "Qdrant collection missing for %s: %s",
-                        vid,
-                        collection_name,
-                    )
-                    missing.append(vid)
+                client = get_qdrant_client()
 
             except Exception as exc:
-                logger.warning(
-                    "Qdrant collection check failed for %s: %s",
-                    vid,
-                    exc,
+
+                logger.exception(
+                    "Failed to initialize Qdrant client."
                 )
-                missing.append(vid)
 
-        # ── 4. Handle missing indexes ────────────────────────────────────
+                yield (
+                    f"❌ Unable to access Qdrant: {exc}",
+                    chat_history,
+                    0,
+                    conversation_state,
+                )
+                return
 
-        if missing:
-            logger.warning(
-                "Missing retrieval indexes for: %s",
-                missing,
-            )
+            # ==========================================================
+            # 3. VALIDATE RETRIEVAL INDEXES
+            # ==========================================================
+
+            missing = []
+
+            for vid in selected_videos:
+
+                # Find the latest retrieval cache for this video.
+                cache_dir = _find_retrieval_cache_dir(vid)
+
+                if cache_dir is None:
+
+                    logger.warning(
+                        "No retrieval cache found for video %s.",
+                        vid,
+                    )
+
+                    missing.append(vid)
+                    continue
+
+                # Load retrieval metadata.
+                chunks_path = cache_dir / "chunks.json"
+                metadata = read_json(chunks_path)
+
+                if not isinstance(metadata, dict):
+
+                    logger.warning(
+                        "Missing or invalid chunks.json for %s.",
+                        vid,
+                    )
+
+                    missing.append(vid)
+                    continue
+
+                transcript_hash = str(
+                    metadata.get("transcript_hash") or ""
+                ).strip()
+
+                if not transcript_hash:
+
+                    logger.warning(
+                        "Missing transcript hash for %s.",
+                        vid,
+                    )
+
+                    missing.append(vid)
+                    continue
+
+                # Verify the expected retrieval cache directory.
+                expected_cache_dir = retrieval_record_path(
+                    vid,
+                    transcript_hash,
+                )
+
+                if cache_dir != expected_cache_dir:
+
+                    logger.warning(
+                        "Retrieval cache metadata mismatch for %s.",
+                        vid,
+                    )
+
+                    missing.append(vid)
+                    continue
+
+                # Verify that cached retrieval chunks are available.
+                cached_chunks = load_cached_chunks(
+                    vid,
+                    transcript_hash,
+                )
+
+                if not cached_chunks:
+
+                    logger.warning(
+                        "No valid retrieval chunks for %s.",
+                        vid,
+                    )
+
+                    missing.append(vid)
+                    continue
+
+                # Identify the corresponding Qdrant collection.
+                collection_name = qdrant_collection_name(
+                    vid,
+                    transcript_hash,
+                )
+
+                try:
+
+                    if client.collection_exists(collection_name):
+
+                        logger.info(
+                            "Qdrant index found for %s: %s",
+                            vid,
+                            collection_name,
+                        )
+
+                    else:
+
+                        logger.warning(
+                            "Qdrant collection missing for %s: %s",
+                            vid,
+                            collection_name,
+                        )
+
+                        missing.append(vid)
+
+                except Exception as exc:
+
+                    logger.warning(
+                        "Qdrant collection check failed for %s: %s",
+                        vid,
+                        exc,
+                    )
+
+                    missing.append(vid)
+
+            # Handle missing indexes.
+            if missing:
+
+                logger.warning(
+                    "Missing retrieval indexes for: %s",
+                    missing,
+                )
+
+                yield (
+                    f"⚠️ {len(missing)}/{len(selected_videos)} videos "
+                    f"lack valid retrieval indexes. "
+                    f"Missing: {', '.join(missing)}",
+                    chat_history,
+                    0,
+                    conversation_state,
+                )
+                return
+
+            # ==========================================================
+            # 4. CROSS-VIDEO HYBRID RETRIEVAL
+            # ==========================================================
 
             yield (
-                f"⚠️ {len(missing)}/{len(selected_videos)} videos "
-                f"lack valid retrieval indexes. "
-                f"Missing: {', '.join(missing)}",
-                "",
-                0,
+                "🔎 Searching across selected videos...",
+                chat_history,
+                20,
+                conversation_state,
             )
-            return
-
-        # ── 5. Execute cross-video hybrid search ──────────────────────────
-
-        yield "🔎 Searching across selected videos...", "", 20
-
-        try:
 
             with log_time("cross-video hybrid search pipeline"):
 
@@ -5304,18 +5500,42 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                 )
 
             if not docs:
+
                 logger.warning(
                     "Cross-video search returned 0 results."
                 )
 
+                # Preserve this interaction in the conversation.
+                updated_history = chat_history + [
+                    {
+                        "role": "user",
+                        "content": question,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "No relevant evidence was found "
+                            "across the selected videos."
+                        ),
+                    },
+                ]
+
+                updated_state = {
+                    "selected_video_ids": selected_videos,
+                    "messages": updated_history,
+                }
+
                 yield (
                     "✅ Search complete.",
-                    "No relevant evidence found across selected videos.",
+                    updated_history,
                     100,
+                    updated_state,
                 )
                 return
 
-            # ── 6. Build context and source references ────────────────────
+            # ==========================================================
+            # 5. BUILD CONTEXT AND SOURCE REFERENCES
+            # ==========================================================
 
             with log_time("cross-video context building"):
 
@@ -5324,7 +5544,65 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                     video_id="multi",
                 )
 
-            # ── 7. Generate LLM answer ────────────────────────────────────
+            if not context.strip():
+
+                logger.warning(
+                    "Cross-video retrieval produced empty context."
+                )
+
+                updated_history = chat_history + [
+                    {
+                        "role": "user",
+                        "content": question,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "I couldn't build usable context "
+                            "from the retrieved transcript chunks."
+                        ),
+                    },
+                ]
+
+                updated_state = {
+                    "selected_video_ids": selected_videos,
+                    "messages": updated_history,
+                }
+
+                yield (
+                    "⚠️ Context construction failed.",
+                    updated_history,
+                    100,
+                    updated_state,
+                )
+                return
+
+            # ==========================================================
+            # 6. FORMAT PREVIOUS CONVERSATION
+            # ==============================================================
+
+            history_str = format_cross_video_chat_history(
+                chat_history,
+                max_messages=10,
+            )
+
+            logger.info(
+                "Cross-video conversation history: %d messages.",
+                len(chat_history),
+            )
+
+            # ==========================================================
+            # 7. GENERATE LLM ANSWER
+            # ==============================================================
+
+            yield (
+                f"🧠 Context ready "
+                f"({estimate_tokens(context)} tokens). "
+                f"Generating answer...",
+                chat_history,
+                85,
+                conversation_state,
+            )
 
             with log_time("cross-video LLM generation"):
 
@@ -5336,11 +5614,13 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                     {
                         "context": context,
                         "question": question,
-                        "chat_history": "None",
+                        "chat_history": history_str,
                     },
                 )
 
-            # ── 8. Render clickable YouTube citations ─────────────────────
+            # ==========================================================
+            # 8. RENDER CLICKABLE YOUTUBE REFERENCES
+            # ==============================================================
 
             rendered = render_clickable_answer(
                 raw,
@@ -5352,23 +5632,54 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                 len(rendered),
             )
 
+            # ==========================================================
+            # 9. APPEND THE NEW CONVERSATION TURN
+            # ==============================================================
+
+            updated_history = chat_history + [
+                {
+                    "role": "user",
+                    "content": question,
+                },
+                {
+                    "role": "assistant",
+                    "content": rendered,
+                },
+            ]
+
+            # Update the independent cross-video state.
+            updated_state = {
+                "selected_video_ids": selected_videos,
+                "messages": updated_history,
+            }
+
+            # ==========================================================
+            # 10. RETURN UPDATED CHATBOT AND STATE TO GRADIO
+            # ==============================================================
+
             yield (
                 "✅ Answer ready.",
-                rendered,
+                updated_history,
                 100,
+                updated_state,
             )
 
         except Exception as exc:
 
-            logger.exception("Cross-video QA error")
+            logger.exception(
+                "Cross-video QA error"
+            )
 
+            # Preserve the existing conversation when an operation fails.
             yield (
                 f"❌ Error: {exc}",
-                "",
+                chat_history,
                 0,
+                conversation_state,
             )
 
     return cross_video_qa_gradio
+
 
 
 # =============================================================================
@@ -5509,15 +5820,18 @@ def build_interface(runtime: RuntimeDeps) -> gr.Blocks:
             Label: Operation status feedback
         
         Tab 4 — Library & Cross-Video Q&A
-            Row:   Indexed Videos dataframe  |  Refresh Library button
-            CheckboxGroup: Select Videos to Search (populated from library)
+            Row: Indexed Videos dataframe | Refresh Library button
+            CheckboxGroup: Select Videos to Search
             Button: Index Selected Videos
             Label: Indexing Status
             Textbox: Cross-Video Question
-            Button: Search Across Videos
+            Row:
+                Button: Search Across Videos
+                Button: Clear Conversation
             Label: Status
             Slider: Progress
-            Markdown: Cross-Video Answer
+            Chatbot: Cross-Video Conversation
+            State: Cross-Video Conversation History
 
     A hidden gr.State component carries the SessionState payload between
     handler calls. Both handlers receive it as their last input and emit
@@ -6329,20 +6643,128 @@ def build_interface(runtime: RuntimeDeps) -> gr.Blocks:
                     fn=refresh_library,
                     outputs=[library_df, video_selector]
                 )
-
-                cross_question_input = gr.Textbox(label="Cross-Video Question", lines=2)
-                cross_ask_btn = gr.Button("🔍 Search Across Videos", variant="primary")
-                cross_status = gr.Label(label="Status")
-                cross_progress = gr.Slider(label="Progress", minimum=0, maximum=100, value=0, interactive=False)
-                cross_answer_out = gr.Markdown(label="Cross-Video Answer")
-
-                cross_qa_handler = _make_cross_video_qa_handler(runtime)
-                cross_ask_btn.click(
-                    fn=cross_qa_handler,
-                    inputs=[video_selector, cross_question_input],
-                    outputs=[cross_status, cross_answer_out, cross_progress],
+                # vvvv
+                # ==============================================================
+                # CROSS-VIDEO CONVERSATION STATE
+                # ==============================================================
+                # Backend storage for the conversation, not directly visible to the user, keeps the cross-video conversation independent.
+                # Gradio supplies its current value to the event handler whenever the user submits a new question.
+                # The handler returns an updated value, which Gradio retains for subsequent events in that user's session.
+                cross_chat_state = gr.State(
+                    value={
+                        "selected_video_ids": [],
+                        "messages": [],
+                    }
                 )
 
+                # ==============================================================
+                # QUESTION INPUT
+                # ==============================================================
+
+                cross_question_input = gr.Textbox(
+                    label="Cross-Video Question",
+                    placeholder="Ask a question about the selected videos...",
+                    lines=2,
+                )
+
+                # ==============================================================
+                # ACTION BUTTONS
+                # ==============================================================
+
+                with gr.Row():
+
+                    cross_ask_btn = gr.Button(
+                        "🔍 Search Across Videos",
+                        variant="primary",
+                        scale=3,
+                    )
+
+                    cross_clear_btn = gr.Button(
+                        "🧹 Clear Conversation",
+                        variant="secondary",
+                        scale=1,
+                    )
+
+                # ==============================================================
+                # STATUS AND PROGRESS
+                # ==============================================================
+
+                cross_status = gr.Label(
+                    label="Status"
+                )
+
+                cross_progress = gr.Slider(
+                    label="Progress",
+                    minimum=0,
+                    maximum=100,
+                    value=0,
+                    interactive=False,
+                )
+
+                # ==============================================================
+                # CROSS-VIDEO CHATBOT
+                # ==============================================================
+                # Receives a list of messages and displays them as a conversation.
+                cross_chatbot = gr.Chatbot(
+                    label="Cross-Video Conversation",
+                    height=450,
+                )
+
+                # ==============================================================
+                # CROSS-VIDEO Q&A HANDLER
+                # ==============================================================
+
+                cross_qa_handler = _make_cross_video_qa_handler(runtime)
+                
+                # The conversation state becomes both an input and an output.
+                # Allows Gradio to maintain the same conversation over successive requests.
+                cross_ask_btn.click(
+                    fn=cross_qa_handler,
+                    inputs=[
+                        video_selector,
+                        cross_question_input,
+                        cross_chat_state,
+                    ],
+                    outputs=[
+                        cross_status,
+                        cross_chatbot,
+                        cross_progress,
+                        cross_chat_state,
+                    ],
+                    show_progress="full",
+                )
+
+                # ==============================================================
+                # CLEAR CONVERSATION
+                # ==============================================================
+                # Provides an explicit way to clear the conversation.
+                # Clears both the visible Chatbot and its corresponding backend state.
+                cross_clear_btn.click(
+                    fn=clear_cross_video_chat,
+                    inputs=[
+                        video_selector,
+                    ],
+                    outputs=[
+                        cross_chatbot,
+                        cross_chat_state,
+                    ],
+                )
+
+                # ==============================================================
+                # RESET HISTORY WHEN VIDEO SELECTION CHANGES
+                # ==============================================================
+                # Event that automatically clears the conversation whenever the selected video list changes.
+                video_selector.change(
+                    fn=clear_cross_video_chat,
+                    inputs=[
+                        video_selector,
+                    ],
+                    outputs=[
+                        cross_chatbot,
+                        cross_chat_state,
+                    ],
+                )
+                # ^^^^
     return interface
 
 

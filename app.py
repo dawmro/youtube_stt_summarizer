@@ -38,7 +38,7 @@ from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Generator, Iterable, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, Generator, Iterable, List, NamedTuple, Optional, Tuple, Union
 from urllib.parse import parse_qs, urlsplit
 
 import gradio as gr
@@ -2905,6 +2905,17 @@ class HybridDoc:
     metadata: Dict[str, Any]
 
 
+@dataclass(frozen=True)
+class CrossVideoSearchProgress:
+    message: str
+    percent: int
+
+
+@dataclass(frozen=True)
+class CrossVideoSearchResult:
+    docs: List[HybridDoc]
+
+
 _BM25_WORD_PATTERN = re.compile(r"\b\w+\b", re.UNICODE)
 
 
@@ -3390,7 +3401,11 @@ def cross_video_hybrid_search(
     dense_candidates_per_video: int = CFG.hybrid_top_k_candidates,
     sparse_candidates_global: int = 200,
     alpha: float = CFG.hybrid_dense_weight,
-) -> List[HybridDoc]:
+) -> Generator[
+    Union[CrossVideoSearchProgress, CrossVideoSearchResult],
+    None,
+    None,
+]:
     """
     Hybrid retrieval across multiple videos using Qdrant for dense search.
 
@@ -3445,7 +3460,8 @@ def cross_video_hybrid_search(
     """
     if not video_ids:
         logger.warning("Cross-video search called with empty video_ids list.")
-        return []
+        yield CrossVideoSearchResult([])
+        return
     
     # Ensure deterministic video selection and remove duplicates.
     video_ids = sorted({
@@ -3458,7 +3474,8 @@ def cross_video_hybrid_search(
         logger.warning(
             "Cross-video search called with empty video_ids list."
         )
-        return []
+        yield CrossVideoSearchResult([])
+        return
 
     alpha = max(0.0, min(1.0, float(alpha)))
 
@@ -3472,14 +3489,30 @@ def cross_video_hybrid_search(
     # ──────────────────────────────────────────────────────────────────────
     # 1) Load vector stores (Qdrant) for selected videos
     # ──────────────────────────────────────────────────────────────────────
+    yield CrossVideoSearchProgress(
+        "📦 Loading Qdrant vector stores...",
+        22,
+    )
+
     with log_time("load cross-video vector stores"):
-        stores = load_vector_stores_for_videos(video_ids, embeddings)
+        stores = load_vector_stores_for_videos(
+            video_ids,
+            embeddings,
+        )
+
+    yield CrossVideoSearchProgress(
+        f"✅ Loaded {len(stores)}/{len(video_ids)} Qdrant vector stores.",
+        24,
+    )
 
     if not stores:
         logger.warning(
-            "No vector stores found. Ensure videos were processed via Summarize/Q&A first."
+            "No vector stores found. Ensure videos were processed "
+            "via Summarize/Q&A first."
         )
-        return []
+
+        yield CrossVideoSearchResult([])
+        return
 
     # ──────────────────────────────────────────────────────────────────────
     # 2) Dense retrieval (per video) with per-video normalization
@@ -3488,49 +3521,92 @@ def cross_video_hybrid_search(
     # collection uses the same embedding model and distance metric.
     dense_norm_by_key: Dict[Tuple[str, int], float] = {}
 
+    store_items = list(stores.items())
+    total_stores = len(store_items)
+
     with log_time("cross-video dense search"):
-        for vid, store in stores.items():
+
+        for index, (vid, store) in enumerate(store_items, start=1):
+
+            start_percent = 25 + int(
+                17 * (index - 1) / total_stores
+            )
+
+            yield CrossVideoSearchProgress(
+                f"🔎 Searching video {index}/{total_stores}: {vid}",
+                start_percent,
+            )
+
             try:
                 docs = store.similarity_search_with_score(
-                    question, k=dense_candidates_per_video
+                    question,
+                    k=dense_candidates_per_video,
                 )
+
             except Exception as exc:
-                logger.warning("Dense search failed for %s: %s", vid, exc)
-                continue
+                logger.warning(
+                    "Dense search failed for %s: %s",
+                    vid,
+                    exc,
+                )
+                docs = []
 
-            if not docs:
-                continue
-
-            raw_scores = [float(score) for _, score in docs]
 
             # Use backend cosine similarity directly. Do not min-max normalize:
             # relative normalization makes the worst retrieved candidate 0.0
             # even when it is highly relevant.
-            norm_scores = [
-                max(0.0, min(1.0, score))
-                for score in raw_scores
-            ]
+            if docs:
 
-            logger.info(
-                "Dense scores for %s: min=%.4f max=%.4f candidates=%d",
-                vid,
-                min(raw_scores) if raw_scores else 0.0,
-                max(raw_scores) if raw_scores else 0.0,
-                len(raw_scores),
+                raw_scores = [
+                    float(score)
+                    for _, score in docs
+                ]
+
+            
+                norm_scores = [
+                    max(0.0, min(1.0, score))
+                    for score in raw_scores
+                ]
+
+                logger.info(
+                    "Dense scores for %s: min=%.4f max=%.4f candidates=%d",
+                    vid,
+                    min(raw_scores) if raw_scores else 0.0,
+                    max(raw_scores) if raw_scores else 0.0,
+                    len(raw_scores),
+                )
+
+                # Deduplicate by (video_id, chunk_id), keeping the best score.
+                for (doc, _), normalized_score in zip(
+                    docs,
+                    norm_scores,
+                ):
+
+                    chunk_id = doc.metadata.get("chunk_id")
+                    doc_vid = doc.metadata.get("video_id") or vid
+
+                    if chunk_id is None:
+                        continue
+
+                    key = (doc_vid, int(chunk_id))
+
+                    previous_score = dense_norm_by_key.get(key)
+
+                    if (
+                        previous_score is None
+                        or normalized_score > previous_score
+                    ):
+                        dense_norm_by_key[key] = normalized_score
+
+            completed_percent = 25 + int(
+                17 * index / total_stores
             )
 
-            # Deduplicate by (video_id, chunk_id), keeping the best score.
-            for (doc, _), nd in zip(docs, norm_scores):
-                chunk_id = doc.metadata.get("chunk_id")
-                doc_vid = doc.metadata.get("video_id") or vid
-
-                if chunk_id is None:
-                    continue
-
-                key = (doc_vid, int(chunk_id))
-                prev = dense_norm_by_key.get(key)
-                if prev is None or nd > prev:
-                    dense_norm_by_key[key] = nd
+            yield CrossVideoSearchProgress(
+                f"✅ Dense search completed for {index}/{total_stores} "
+                f"videos. Retrieved {len(dense_norm_by_key)} unique candidates.",
+                completed_percent,
+            )
 
     if not dense_norm_by_key:
         logger.warning(
@@ -3540,18 +3616,46 @@ def cross_video_hybrid_search(
     # ──────────────────────────────────────────────────────────────────────
     # 3) Load all chunks for BM25 and build lookup index
     # ──────────────────────────────────────────────────────────────────────
+    yield CrossVideoSearchProgress(
+        "📚 Loading transcript chunks from cache...",
+        43,
+    )
+
     with log_time("load cross-video chunks"):
         all_chunks = load_chunks_for_videos(video_ids)
 
     if not all_chunks:
-        logger.warning("No retrieval chunks found on disk for selected videos.")
-        return []
+        logger.warning(
+            "No retrieval chunks found on disk for selected videos."
+        )
+
+        yield CrossVideoSearchResult([])
+        return
+
+    yield CrossVideoSearchProgress(
+        f"✅ Loaded {len(all_chunks):,} transcript chunks.",
+        46,
+    )
 
     # Build lookup so we can map (video_id, chunk_id) -> chunk object.
+    yield CrossVideoSearchProgress(
+        "🗂️ Building transcript chunk lookup...",
+        47,
+    )
     chunk_by_key: Dict[Tuple[str, int], RetrievalChunk] = {}
-    for c in all_chunks:
-        vid = getattr(c, "video_id", None) or "unknown"
-        chunk_by_key[(vid, int(c.chunk_id))] = c
+
+    for chunk in all_chunks:
+
+        vid = getattr(chunk, "video_id", None) or "unknown"
+
+        chunk_by_key[
+            (vid, int(chunk.chunk_id))
+        ] = chunk
+
+    yield CrossVideoSearchProgress(
+        f"✅ Indexed {len(chunk_by_key):,} transcript chunks.",
+        48,
+    )
 
     # ──────────────────────────────────────────────────────────────────────
     # 4) Sparse retrieval (BM25)
@@ -3559,6 +3663,11 @@ def cross_video_hybrid_search(
     # BM25 requires scoring the entire corpus, which is O(total_chunks).
     # We still compute full scores but only keep the top-N sparse candidates
     # to reduce fusion work and prevent BM25 from dominating all results.
+
+    yield CrossVideoSearchProgress(
+        "🔎 Checking the cross-video BM25 index cache...",
+        49,
+    )
 
     # Generate a cache key identifying the complete BM25 corpus and its configuration.
     bm25_cache_key = cross_video_bm25_cache_key(video_ids)
@@ -3590,6 +3699,11 @@ def cross_video_hybrid_search(
                 len(all_chunks),
             )
 
+            yield CrossVideoSearchProgress(
+                "✅ Reusing cached BM25 index.",
+                59,
+            )
+
     # Cache miss: build the index.
     if bm25 is None:
 
@@ -3599,11 +3713,51 @@ def cross_video_hybrid_search(
             len(all_chunks),
         )
 
-        with log_time("build cross-video BM25 index"):
+        yield CrossVideoSearchProgress(
+            "⚙️ Building a new BM25 index...",
+            50,
+        )
 
-            bm25 = build_bm25_index(all_chunks)
+        tokenized_corpus: List[List[str]] = []
 
-        # Save the index for subsequent questions.
+        total_chunks = len(all_chunks)
+
+        # Produce at most approximately 10 progress updates
+        # during chunk tokenization.
+        progress_interval = max(
+            1,
+            (total_chunks + 9) // 10,
+        )
+
+        # Make the tokenization loop visible to the progress generator.
+        for index, chunk in enumerate(all_chunks, start=1):
+
+            tokenized_corpus.append(
+                tokenize_text(chunk.text)
+            )
+
+            if (
+                index % progress_interval == 0
+                or index == total_chunks
+            ):
+
+                percent = 50 + int(
+                    8 * index / total_chunks
+                )
+
+                yield CrossVideoSearchProgress(
+                    f"⚙️ Tokenizing transcript chunks "
+                    f"{index:,}/{total_chunks:,}...",
+                    percent,
+                )
+
+        yield CrossVideoSearchProgress(
+            "⚙️ Finalizing the BM25 index...",
+            58,
+        )
+
+        bm25 = BM25Okapi(tokenized_corpus)
+
         if bm25_cache_key is not None:
 
             _CROSS_VIDEO_BM25_CACHE.put(
@@ -3621,10 +3775,33 @@ def cross_video_hybrid_search(
                 len(all_chunks),
             )
 
+        yield CrossVideoSearchProgress(
+            "✅ BM25 index built and cached.",
+            59,
+        )
+
+    yield CrossVideoSearchProgress(
+        "🔤 Tokenizing the search question...",
+        60,
+    )
+
     query_tokens = tokenize_text(question)
 
+    yield CrossVideoSearchProgress(
+        f"🔎 Calculating BM25 scores across "
+        f"{len(all_chunks):,} chunks...",
+        61,
+    )
+
     with log_time("BM25 scoring"):
-        bm25_scores = list(bm25.get_scores(query_tokens))
+        bm25_scores = list(
+            bm25.get_scores(query_tokens)
+        )
+
+    yield CrossVideoSearchProgress(
+        "✅ BM25 scoring completed.",
+        63,
+    )
 
     if bm25_scores:
         max_bm25 = max(bm25_scores)
@@ -3646,11 +3823,22 @@ def cross_video_hybrid_search(
         key=lambda i: norm_sparse[i] if i < len(norm_sparse) else 0.0,
     )
 
+    yield CrossVideoSearchProgress(
+        f"✅ Selected {len(sparse_top_indices)} "
+        f"sparse retrieval candidates.",
+        64,
+    )
+
     sparse_norm_by_key: Dict[Tuple[str, int], float] = {}
     for idx in sparse_top_indices:
         chunk = all_chunks[idx]
         vid = getattr(chunk, "video_id", None) or "unknown"
         sparse_norm_by_key[(vid, int(chunk.chunk_id))] = norm_sparse[idx]
+
+    yield CrossVideoSearchProgress(
+        "🔀 Combining dense and sparse retrieval scores...",
+        65,
+    )
 
     # ──────────────────────────────────────────────────────────────────────
     # 5) Fusion on union of dense + sparse candidate keys
@@ -3705,7 +3893,12 @@ def cross_video_hybrid_search(
         len(results),
     )
 
-    return results
+    yield CrossVideoSearchProgress(
+        f"✅ Ranked {len(results)} final retrieval results.",
+        66,
+    )
+
+    yield CrossVideoSearchResult(results)
 
 # =============================================================================
 # SPEAKER DIARIZATION
@@ -5491,12 +5684,33 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                 conversation_state,
             )
 
-            with log_time("cross-video hybrid search pipeline"):
+            docs = None
 
-                docs = cross_video_hybrid_search(
+            with log_time("cross-video hybrid search pipeline"):
+                # Every progress event produced by the retrieval function now becomes an actual Gradio yield.
+                for event in cross_video_hybrid_search(
                     question=question,
                     video_ids=selected_videos,
                     embeddings=runtime.embeddings,
+                ):
+
+                    if isinstance(event, CrossVideoSearchProgress):
+
+                        yield (
+                            event.message,
+                            chat_history,
+                            event.percent,
+                            conversation_state,
+                        )
+
+                    elif isinstance(event, CrossVideoSearchResult):
+
+                        docs = event.docs
+
+
+            if docs is None:
+                raise RuntimeError(
+                    "Cross-video search finished without returning a result."
                 )
 
             if not docs:
@@ -5537,12 +5751,27 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
             # 5. BUILD CONTEXT AND SOURCE REFERENCES
             # ==========================================================
 
+            yield (
+                "📝 Building transcript context and source references...",
+                chat_history,
+                68,
+                conversation_state,
+            )
+
             with log_time("cross-video context building"):
 
                 context, source_lookup = build_context_with_sources(
                     docs,
                     video_id="multi",
                 )
+
+            yield (
+                f"✅ Context prepared from {len(source_lookup)} "
+                f"transcript sources.",
+                chat_history,
+                72,
+                conversation_state,
+            )
 
             if not context.strip():
 
@@ -5581,9 +5810,23 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
             # 6. FORMAT PREVIOUS CONVERSATION
             # ==============================================================
 
+            yield (
+                "💬 Preparing conversation history...",
+                chat_history,
+                74,
+                conversation_state,
+            )
+
             history_str = format_cross_video_chat_history(
                 chat_history,
                 max_messages=10,
+            )
+
+            yield (
+                "🧠 Preparing the question and transcript prompt...",
+                chat_history,
+                76,
+                conversation_state,
             )
 
             logger.info(
@@ -5595,18 +5838,17 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
             # 7. GENERATE LLM ANSWER
             # ==============================================================
 
+            tpl = get_prompt_template(runtime.qa_chain)
+
             yield (
-                f"🧠 Context ready "
-                f"({estimate_tokens(context)} tokens). "
-                f"Generating answer...",
+                f"📤 Sending prompt to Ollama "
+                f"({estimate_tokens(context):,} context tokens)...",
                 chat_history,
-                85,
+                80,
                 conversation_state,
             )
 
             with log_time("cross-video LLM generation"):
-
-                tpl = get_prompt_template(runtime.qa_chain)
 
                 raw = run_llm_dynamic(
                     runtime.llm,
@@ -5618,13 +5860,34 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                     },
                 )
 
+            yield (
+                "✅ Ollama returned the answer. Processing citations...",
+                chat_history,
+                96,
+                conversation_state,
+            )
+
             # ==========================================================
             # 8. RENDER CLICKABLE YOUTUBE REFERENCES
             # ==============================================================
 
+            yield (
+                "🔗 Resolving YouTube timestamps and citations...",
+                chat_history,
+                97,
+                conversation_state,
+            )
+
             rendered = render_clickable_answer(
                 raw,
                 source_lookup,
+            )
+
+            yield (
+                "💾 Saving the conversation turn...",
+                chat_history,
+                99,
+                conversation_state,
             )
 
             logger.info(

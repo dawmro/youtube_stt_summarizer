@@ -44,6 +44,8 @@ The tool uses speech-to-text, Ollama, and Retrieval-Augmented Generation (RAG). 
 
 ![Q&A tab](https://github.com/dawmro/youtube_stt_summarizer/blob/main/img/view_qa.png?raw=true)
 
+![Cross-Video Q&A tab](https://github.com/dawmro/youtube_stt_summarizer/blob/main/img/view_crossvideo_qa.png?raw=true)
+
 ## How it works
 
 ```

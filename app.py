@@ -5472,33 +5472,83 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
 
         chat_history = conversation_state["messages"]
 
-        if not selected_videos:
-            yield (
-                "❌ Please select at least one video.",
-                chat_history,
+        # ==============================================================
+        # PROGRESS TRACKING
+        # ==============================================================
+
+        last_progress = 0
+
+
+        def progress_update(
+            message: str,
+            percent: int,
+            *,
+            history_override: Optional[List[Dict[str, str]]] = None,
+            state_override: Optional[Dict[str, Any]] = None,
+        ) -> Tuple[str, List[Dict[str, str]], int, Dict[str, Any]]:
+            """
+            Build a standard Gradio progress update.
+
+            Progress is monotonic: it can increase, but never decrease.
+
+            Optional overrides allow the caller to return updated
+            conversation history and state when a conversation turn
+            has been completed or an early result has been produced.
+            """
+            nonlocal last_progress
+
+            requested_percent = max(
                 0,
-                conversation_state,
+                min(100, int(percent)),
+            )
+
+            last_progress = max(
+                last_progress,
+                requested_percent,
+            )
+
+            output_history = (
+                chat_history
+                if history_override is None
+                else history_override
+            )
+
+            output_state = (
+                conversation_state
+                if state_override is None
+                else state_override
+            )
+
+            return (
+                message,
+                output_history,
+                last_progress,
+                output_state,
+            )
+
+        if not selected_videos:
+            yield progress_update(
+                "❌ Please select at least one video.",
+                0,
             )
             return
 
         if not question:
-            yield (
+            yield progress_update(
                 "❌ Please provide a question.",
-                chat_history,
                 0,
-                conversation_state,
             )
             return
 
         if not QDRANT_AVAILABLE:
             logger.error("Qdrant dependencies are unavailable.")
 
-            yield (
-                "❌ Qdrant dependencies are unavailable. "
-                "Install qdrant-client and langchain-qdrant.",
-                chat_history,
+            yield progress_update(
+                (
+                    "❌ Qdrant dependencies are unavailable. "
+                    "Install qdrant-client and langchain-qdrant."
+                ),
                 0,
-                conversation_state,
             )
             return
 
@@ -5508,20 +5558,24 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
             question[:50],
         )
 
-        yield (
+        yield progress_update(
             "🔎 Checking retrieval indexes...",
-            chat_history,
             5,
-            conversation_state,
         )
 
         try:
 
-            # ==========================================================
+            # ==============================================================
             # 2. INITIALIZE QDRANT CLIENT
-            # ==========================================================
+            # ==============================================================
+
+            yield progress_update(
+                "🔌 Connecting to Qdrant...",
+                6,
+            )
 
             try:
+
                 client = get_qdrant_client()
 
             except Exception as exc:
@@ -5530,23 +5584,130 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                     "Failed to initialize Qdrant client."
                 )
 
-                yield (
+                yield progress_update(
                     f"❌ Unable to access Qdrant: {exc}",
-                    chat_history,
-                    0,
-                    conversation_state,
+                    last_progress,
                 )
+
                 return
 
-            # ==========================================================
-            # 3. VALIDATE RETRIEVAL INDEXES
-            # ==========================================================
+
+            yield progress_update(
+                "✅ Qdrant connection established. Starting index validation...",
+                7,
+            )
+
+
+            # ==============================================================
+            # VALIDATION PROGRESS HELPERS
+            # ==============================================================
+
+            total_videos = len(selected_videos)
+
+            validation_steps_per_video = 5
+
+            validation_progress_start = 7
+            validation_progress_end = 20
 
             missing = []
 
-            for vid in selected_videos:
 
-                # Find the latest retrieval cache for this video.
+            def validation_percent(
+                video_index: int,
+                completed_steps: int,
+            ) -> int:
+                """
+                Calculate progress within the retrieval-index validation phase.
+
+                Each video has five logical validation stages.
+
+                A failed video is treated as a completed validation attempt:
+                the remaining checks for that video are skipped.
+                """
+                total_steps = (
+                    total_videos * validation_steps_per_video
+                )
+
+                completed_total_steps = (
+                    (video_index - 1) * validation_steps_per_video
+                    + completed_steps
+                )
+
+                fraction = completed_total_steps / total_steps
+
+                return validation_progress_start + round(
+                    (validation_progress_end - validation_progress_start)
+                    * fraction
+                )
+
+
+            def validation_update(
+                video_index: int,
+                completed_steps: int,
+                message: str,
+            ) -> Tuple[str, List[Dict[str, str]], int, Dict[str, Any]]:
+                """
+                Build a Gradio update for an individual validation stage.
+                """
+                percent = validation_percent(
+                    video_index,
+                    completed_steps,
+                )
+
+                return progress_update(
+                    message,
+                    percent,
+                )
+
+
+            def reject_video(
+                video_index: int,
+                video_id: str,
+                reason: str,
+            ) -> Tuple[str, List[Dict[str, str]], int, Dict[str, Any]]:
+                """
+                Record a video with an invalid retrieval index.
+
+                Remaining validation checks for this video are skipped.
+                Its allocated progress range is completed so that validation
+                of the next video cannot cause progress to move backwards.
+                """
+                missing.append(video_id)
+
+                logger.warning(
+                    "Retrieval index validation failed for %s: %s",
+                    video_id,
+                    reason,
+                )
+
+                return validation_update(
+                    video_index,
+                    validation_steps_per_video,
+                    (
+                        f"⚠️ Video {video_index}/{total_videos}: "
+                        f"{video_id} — {reason}. Skipping remaining checks."
+                    ),
+                )
+
+            # ==============================================================
+            # 3. VALIDATE RETRIEVAL INDEXES
+            # ==============================================================
+
+            for index, vid in enumerate(selected_videos, start=1):
+
+                # ----------------------------------------------------------
+                # STAGE 1: Locate retrieval cache
+                # ----------------------------------------------------------
+
+                yield validation_update(
+                    index,
+                    0,
+                    (
+                        f"🔎 Video {index}/{total_videos}: "
+                        f"Locating retrieval cache for {vid}..."
+                    ),
+                )
+
                 cache_dir = _find_retrieval_cache_dir(vid)
 
                 if cache_dir is None:
@@ -5556,21 +5717,48 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                         vid,
                     )
 
-                    missing.append(vid)
+                    yield reject_video(
+                        index,
+                        vid,
+                        "Retrieval cache directory not found",
+                    )
+
                     continue
 
-                # Load retrieval metadata.
+                yield validation_update(
+                    index,
+                    1,
+                    (
+                        f"✅ Video {index}/{total_videos}: "
+                        f"Retrieval cache directory found."
+                    ),
+                )
+
+                # ----------------------------------------------------------
+                # STAGE 2: Read and validate retrieval metadata
+                # ----------------------------------------------------------
+
+                yield validation_update(
+                    index,
+                    1,
+                    (
+                        f"📄 Video {index}/{total_videos}: "
+                        f"Reading chunks.json metadata..."
+                    ),
+                )
+
                 chunks_path = cache_dir / "chunks.json"
+
                 metadata = read_json(chunks_path)
 
                 if not isinstance(metadata, dict):
 
-                    logger.warning(
-                        "Missing or invalid chunks.json for %s.",
+                    yield reject_video(
+                        index,
                         vid,
+                        "Missing or invalid chunks.json metadata",
                     )
 
-                    missing.append(vid)
                     continue
 
                 transcript_hash = str(
@@ -5579,15 +5767,36 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
 
                 if not transcript_hash:
 
-                    logger.warning(
-                        "Missing transcript hash for %s.",
+                    yield reject_video(
+                        index,
                         vid,
+                        "Transcript hash is missing",
                     )
 
-                    missing.append(vid)
                     continue
 
-                # Verify the expected retrieval cache directory.
+                yield validation_update(
+                    index,
+                    2,
+                    (
+                        f"✅ Video {index}/{total_videos}: "
+                        f"Retrieval metadata validated."
+                    ),
+                )
+
+                # ----------------------------------------------------------
+                # STAGE 3: Verify retrieval cache identity
+                # ----------------------------------------------------------
+
+                yield validation_update(
+                    index,
+                    2,
+                    (
+                        f"🔐 Video {index}/{total_videos}: "
+                        f"Verifying retrieval cache identity..."
+                    ),
+                )
+
                 expected_cache_dir = retrieval_record_path(
                     vid,
                     transcript_hash,
@@ -5595,15 +5804,36 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
 
                 if cache_dir != expected_cache_dir:
 
-                    logger.warning(
-                        "Retrieval cache metadata mismatch for %s.",
+                    yield reject_video(
+                        index,
                         vid,
+                        "Retrieval cache metadata does not match the expected cache path",
                     )
 
-                    missing.append(vid)
                     continue
 
-                # Verify that cached retrieval chunks are available.
+                yield validation_update(
+                    index,
+                    3,
+                    (
+                        f"✅ Video {index}/{total_videos}: "
+                        f"Retrieval cache identity verified."
+                    ),
+                )
+
+                # ----------------------------------------------------------
+                # STAGE 4: Load cached retrieval chunks
+                # ----------------------------------------------------------
+
+                yield validation_update(
+                    index,
+                    3,
+                    (
+                        f"📚 Video {index}/{total_videos}: "
+                        f"Loading cached transcript chunks..."
+                    ),
+                )
+
                 cached_chunks = load_cached_chunks(
                     vid,
                     transcript_hash,
@@ -5611,39 +5841,46 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
 
                 if not cached_chunks:
 
-                    logger.warning(
-                        "No valid retrieval chunks for %s.",
+                    yield reject_video(
+                        index,
                         vid,
+                        "No valid retrieval chunks found",
                     )
 
-                    missing.append(vid)
                     continue
 
-                # Identify the corresponding Qdrant collection.
+                yield validation_update(
+                    index,
+                    4,
+                    (
+                        f"✅ Video {index}/{total_videos}: "
+                        f"Loaded {len(cached_chunks):,} retrieval chunks."
+                    ),
+                )
+
+                # ----------------------------------------------------------
+                # STAGE 5: Check Qdrant collection
+                # ----------------------------------------------------------
+
                 collection_name = qdrant_collection_name(
                     vid,
                     transcript_hash,
                 )
 
+                yield validation_update(
+                    index,
+                    4,
+                    (
+                        f"🔌 Video {index}/{total_videos}: "
+                        f"Checking Qdrant collection..."
+                    ),
+                )
+
                 try:
 
-                    if client.collection_exists(collection_name):
-
-                        logger.info(
-                            "Qdrant index found for %s: %s",
-                            vid,
-                            collection_name,
-                        )
-
-                    else:
-
-                        logger.warning(
-                            "Qdrant collection missing for %s: %s",
-                            vid,
-                            collection_name,
-                        )
-
-                        missing.append(vid)
+                    collection_exists = client.collection_exists(
+                        collection_name
+                    )
 
                 except Exception as exc:
 
@@ -5653,9 +5890,50 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                         exc,
                     )
 
-                    missing.append(vid)
+                    yield reject_video(
+                        index,
+                        vid,
+                        "Unable to verify Qdrant collection",
+                    )
 
-            # Handle missing indexes.
+                    continue
+
+                if not collection_exists:
+
+                    logger.warning(
+                        "Qdrant collection missing for %s: %s",
+                        vid,
+                        collection_name,
+                    )
+
+                    yield reject_video(
+                        index,
+                        vid,
+                        "Qdrant collection does not exist",
+                    )
+
+                    continue
+
+                logger.info(
+                    "Qdrant index found for %s: %s",
+                    vid,
+                    collection_name,
+                )
+
+                yield validation_update(
+                    index,
+                    5,
+                    (
+                        f"✅ Video {index}/{total_videos}: "
+                        f"Qdrant collection verified."
+                    ),
+                )
+
+
+            # ==============================================================
+            # 3a. HANDLE MISSING INDEXES
+            # ==============================================================
+
             if missing:
 
                 logger.warning(
@@ -5663,25 +5941,29 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                     missing,
                 )
 
-                yield (
-                    f"⚠️ {len(missing)}/{len(selected_videos)} videos "
-                    f"lack valid retrieval indexes. "
-                    f"Missing: {', '.join(missing)}",
-                    chat_history,
-                    0,
-                    conversation_state,
+                yield progress_update(
+                    (
+                        f"⚠️ Retrieval validation failed for "
+                        f"{len(missing)}/{total_videos} videos. "
+                        f"Missing or invalid: {', '.join(missing)}"
+                    ),
+                    validation_progress_end,
                 )
+
                 return
+
+            yield progress_update(
+                f"✅ All {total_videos} selected videos passed retrieval-index validation.",
+                validation_progress_end,
+            )
 
             # ==========================================================
             # 4. CROSS-VIDEO HYBRID RETRIEVAL
             # ==========================================================
 
-            yield (
-                "🔎 Searching across selected videos...",
-                chat_history,
-                20,
-                conversation_state,
+            yield progress_update(
+                "🔎 Starting cross-video hybrid retrieval...",
+                21,
             )
 
             docs = None
@@ -5696,11 +5978,9 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
 
                     if isinstance(event, CrossVideoSearchProgress):
 
-                        yield (
+                        yield progress_update(
                             event.message,
-                            chat_history,
                             event.percent,
-                            conversation_state,
                         )
 
                     elif isinstance(event, CrossVideoSearchResult):
@@ -5739,23 +6019,25 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                     "messages": updated_history,
                 }
 
-                yield (
-                    "✅ Search complete.",
-                    updated_history,
+                yield progress_update(
+                    (
+                        "✅ Search completed. "
+                        "No relevant evidence was found across the selected videos."
+                    ),
                     100,
-                    updated_state,
+                    history_override=updated_history,
+                    state_override=updated_state,
                 )
+
                 return
 
-            # ==========================================================
+            # ==============================================================
             # 5. BUILD CONTEXT AND SOURCE REFERENCES
-            # ==========================================================
+            # ==============================================================
 
-            yield (
-                "📝 Building transcript context and source references...",
-                chat_history,
+            yield progress_update(
+                "📝 Building transcript context from retrieved chunks...",
                 68,
-                conversation_state,
             )
 
             with log_time("cross-video context building"):
@@ -5765,13 +6047,17 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                     video_id="multi",
                 )
 
-            yield (
-                f"✅ Context prepared from {len(source_lookup)} "
-                f"transcript sources.",
-                chat_history,
+            context_tokens = estimate_tokens(context)
+
+            yield progress_update(
+                (
+                    f"✅ Context prepared from {len(source_lookup)} "
+                    f"transcript sources "
+                    f"({context_tokens:,} estimated tokens)."
+                ),
                 72,
-                conversation_state,
             )
+
 
             if not context.strip():
 
@@ -5798,23 +6084,25 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                     "messages": updated_history,
                 }
 
-                yield (
-                    "⚠️ Context construction failed.",
-                    updated_history,
+                yield progress_update(
+                    (
+                        "⚠️ Retrieval completed, but usable "
+                        "transcript context could not be constructed."
+                    ),
                     100,
-                    updated_state,
+                    history_override=updated_history,
+                    state_override=updated_state,
                 )
-                return
 
-            # ==========================================================
-            # 6. FORMAT PREVIOUS CONVERSATION
+                return
+            
+            # ==============================================================
+            # 6. PREPARE CONVERSATION HISTORY
             # ==============================================================
 
-            yield (
-                "💬 Preparing conversation history...",
-                chat_history,
+            yield progress_update(
+                "💬 Preparing previous conversation messages...",
                 74,
-                conversation_state,
             )
 
             history_str = format_cross_video_chat_history(
@@ -5822,30 +6110,76 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                 max_messages=10,
             )
 
-            yield (
-                "🧠 Preparing the question and transcript prompt...",
-                chat_history,
-                76,
-                conversation_state,
+            history_tokens = (
+                estimate_tokens(history_str)
+                if history_str != "None"
+                else 0
             )
 
             logger.info(
-                "Cross-video conversation history: %d messages.",
+                "Cross-video conversation history: "
+                "%d messages, approximately %d tokens.",
                 len(chat_history),
+                history_tokens,
             )
 
-            # ==========================================================
-            # 7. GENERATE LLM ANSWER
+            yield progress_update(
+                (
+                    f"✅ Conversation history prepared "
+                    f"({len(chat_history)} stored messages, "
+                    f"{history_tokens:,} estimated tokens)."
+                ),
+                75,
+            )
+
             # ==============================================================
+            # 7. PREPARE Q&A PROMPT
+            # ==============================================================
+
+            yield progress_update(
+                "🧩 Loading the Q&A prompt template...",
+                76,
+            )
 
             tpl = get_prompt_template(runtime.qa_chain)
 
-            yield (
-                f"📤 Sending prompt to Ollama "
-                f"({estimate_tokens(context):,} context tokens)...",
-                chat_history,
+            if not tpl or not tpl.strip():
+                raise ValueError(
+                    "The Q&A prompt template is empty."
+                )
+
+            yield progress_update(
+                "✅ Q&A prompt template loaded.",
+                77,
+            )
+
+            question_tokens = estimate_tokens(question)
+
+            yield progress_update(
+                (
+                    f"📋 Preparing LLM input: "
+                    f"{context_tokens:,} context tokens, "
+                    f"{question_tokens:,} question tokens, "
+                    f"{history_tokens:,} history tokens."
+                ),
+                79,
+            )
+
+            # ==============================================================
+            # 8. GENERATE LLM ANSWER
+            # ==============================================================
+
+            yield progress_update(
+                (
+                    f"📤 Sending the question and transcript context "
+                    f"to Ollama ({context_tokens:,} context tokens)..."
+                ),
                 80,
-                conversation_state,
+            )
+
+            yield progress_update(
+                "⏳ Waiting for Ollama to generate the answer...",
+                82,
             )
 
             with log_time("cross-video LLM generation"):
@@ -5860,22 +6194,32 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                     },
                 )
 
-            yield (
-                "✅ Ollama returned the answer. Processing citations...",
-                chat_history,
-                96,
-                conversation_state,
+            if not raw or not raw.strip():
+
+                raise RuntimeError(
+                    "Ollama returned an empty answer."
+                )
+
+            logger.info(
+                "Ollama response received: %d characters.",
+                len(raw),
             )
 
-            # ==========================================================
-            # 8. RENDER CLICKABLE YOUTUBE REFERENCES
+            yield progress_update(
+                (
+                    f"✅ Ollama returned an answer "
+                    f"({len(raw):,} characters)."
+                ),
+                96,
+            )
+
+            # ==============================================================
+            # 9. RENDER CLICKABLE YOUTUBE REFERENCES
             # ==============================================================
 
-            yield (
-                "🔗 Resolving YouTube timestamps and citations...",
-                chat_history,
+            yield progress_update(
+                "🔗 Converting source citations into clickable YouTube links...",
                 97,
-                conversation_state,
             )
 
             rendered = render_clickable_answer(
@@ -5883,21 +6227,25 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                 source_lookup,
             )
 
-            yield (
-                "💾 Saving the conversation turn...",
-                chat_history,
-                99,
-                conversation_state,
-            )
-
             logger.info(
-                "Cross-video QA successful. Answer length: %d chars.",
+                "Citation rendering completed. Answer length: %d characters.",
                 len(rendered),
             )
 
-            # ==========================================================
-            # 9. APPEND THE NEW CONVERSATION TURN
+            yield progress_update(
+                "✅ YouTube timestamp references rendered successfully.",
+                98,
+            )
+
+
             # ==============================================================
+            # 10. UPDATE CONVERSATION HISTORY
+            # ==============================================================
+
+            yield progress_update(
+                "💬 Updating cross-video conversation history...",
+                99,
+            )
 
             updated_history = chat_history + [
                 {
@@ -5910,21 +6258,27 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                 },
             ]
 
-            # Update the independent cross-video state.
             updated_state = {
                 "selected_video_ids": selected_videos,
                 "messages": updated_history,
             }
 
-            # ==========================================================
-            # 10. RETURN UPDATED CHATBOT AND STATE TO GRADIO
+            logger.info(
+                "Cross-video QA successful. "
+                "Conversation now contains %d messages.",
+                len(updated_history),
+            )
+
+
+            # ==============================================================
+            # 11. RETURN UPDATED CHATBOT AND STATE TO GRADIO
             # ==============================================================
 
-            yield (
+            yield progress_update(
                 "✅ Answer ready.",
-                updated_history,
                 100,
-                updated_state,
+                history_override=updated_history,
+                state_override=updated_state,
             )
 
         except Exception as exc:
@@ -5933,12 +6287,9 @@ def _make_cross_video_qa_handler(runtime: RuntimeDeps):
                 "Cross-video QA error"
             )
 
-            # Preserve the existing conversation when an operation fails.
-            yield (
-                f"❌ Error: {exc}",
-                chat_history,
-                0,
-                conversation_state,
+            yield progress_update(
+                f"❌ Cross-video Q&A failed: {exc}",
+                last_progress,
             )
 
     return cross_video_qa_gradio

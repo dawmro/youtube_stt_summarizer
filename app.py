@@ -2369,23 +2369,31 @@ def load_cached_chunks(video_id: str, transcript_hash: str) -> Optional[List[Ret
         return None
 
 
-def get_or_create_chunks(state: SessionState, runtime: RuntimeDeps) -> None:
+def get_or_create_chunks(
+    state: SessionState,
+    runtime: RuntimeDeps,
+) -> str:
     """Populate state.chunks from cache or by building from transcript segments.
 
-    Mutates state in place. A no-op when state.chunks is already set.
+    Mutates state in place. Returns early when state.chunks is not None.
 
     Strategy:
     1. Check disk cache for chunks.json (fast path for repeat runs)
     2. If miss, build chunks via semantic embedding similarity
-    3. Persist chunks.json for future cache hits
+
+    Returns:
+        Source of the chunks: "session", "disk", or "built".
 
     Note: Vector store persistence is handled by Qdrant server-side;
     this function only manages the chunk metadata layer.
     """
     if state.chunks is not None:
-        return
+        return "session"
 
-    cached_chunks = load_cached_chunks(state.video_id, state.transcript_hash)
+    cached_chunks = load_cached_chunks(
+        state.video_id,
+        state.transcript_hash,
+    )
     if cached_chunks:
         state.chunks = cached_chunks
         logger.info(
@@ -2393,15 +2401,19 @@ def get_or_create_chunks(state: SessionState, runtime: RuntimeDeps) -> None:
             len(state.chunks),
             state.video_id,
         )
-        return
+        return "disk"
 
     logger.info(
         "Building retrieval chunks from %d segments...",
         len(state.transcript_segments),
     )
     with log_time("build_retrieval_chunks"):
-        state.chunks = build_retrieval_chunks(state.transcript_segments, runtime.embeddings)
+        state.chunks = build_retrieval_chunks(
+            state.transcript_segments,
+            runtime.embeddings,
+        )
     logger.info("Built %d retrieval chunks.", len(state.chunks))
+    return "built"
 
 
 _qdrant_client_instance = None
@@ -5147,6 +5159,41 @@ def _make_qa_handler(runtime: RuntimeDeps):
         state.qa_prompt_override = qa_prompt_override.strip()
         question = user_question.strip()
 
+        # ==============================================================
+        # PROGRESS TRACKING
+        # ==============================================================
+
+        progress = 0
+
+
+        def qa_progress_update(
+            message: str,
+            percent: int,
+        ) -> Tuple[str, List[Dict[str, str]], int, Dict[str, Any]]:
+            """
+            Build a standard single-video Gradio Q&A update.
+
+            Progress is monotonic and is never allowed to decrease.
+            """
+            nonlocal progress
+
+            requested_percent = max(
+                0,
+                min(100, int(percent)),
+            )
+
+            progress = max(
+                progress,
+                requested_percent,
+            )
+
+            return (
+                message,
+                state.chat_history,
+                progress,
+                state.to_gradio(),
+            )
+
         # ── Input validation ─────────────────────────────────────────────────
         if not question:
             yield "❌ Please provide a question.", state.chat_history, 0, state.to_gradio()
@@ -5167,22 +5214,45 @@ def _make_qa_handler(runtime: RuntimeDeps):
 
             # ── Transcript fetch (skipped when session already has it) ────────
             if state.needs_transcript_refresh(video_url):
+
                 transcript: Optional[str] = None
                 segments: Optional[List[TranscriptSegment]] = None
 
-                for update in fetch_transcript_from_stt_stream(video_url, runtime):
-                    # Scale STT progress into 0-40 % of the overall bar.
-                    progress = min(40, max(5, int(update.progress * 0.4)))
+                yield qa_progress_update(
+                    "🎬 Preparing to retrieve the YouTube transcript...",
+                    2,
+                )
+
+                for update in fetch_transcript_from_stt_stream(
+                    video_url,
+                    runtime,
+                ):
+                    # Scale STT progress into 5-40 % of the overall bar.
+                    mapped_progress = min(
+                        40,
+                        max(5, int(update.progress * 0.4)),
+                    )
+
                     transcript = update.transcript or transcript
                     segments = update.segments or segments
-                    yield update.message, state.chat_history, progress, state.to_gradio()
+
+                    yield qa_progress_update(
+                        update.message,
+                        mapped_progress,
+                    )
 
                 if not transcript or not segments:
-                    raise RuntimeError("Failed to fetch transcript.")
+                    raise RuntimeError(
+                        "Failed to fetch transcript."
+                    )
                 
                 # Note: set_transcript() calls reset_derived(), which clears chat_history.
                 # This is intentional: switching videos starts a fresh conversation.
-                state.set_transcript(video_url, transcript, segments)
+                state.set_transcript(
+                    video_url,
+                    transcript,
+                    segments,
+                )
 
             elif not state.transcript_segments:
                 raise RuntimeError(
@@ -5190,41 +5260,119 @@ def _make_qa_handler(runtime: RuntimeDeps):
                     "Re-run Summarize to rebuild the session."
                 )
 
-            # ── Retrieval chunk preparation ──────────────────────────────────
-            progress = 45
-            yield (
-                "🧩 Preparing timestamp-aware retrieval chunks...",
-                state.chat_history, progress, state.to_gradio(),
-            )
-            get_or_create_chunks(state, runtime)
+            else:
 
-            # ── Qdrant vector store ──────────────────────────────────────────
-            progress = 65
-            yield (
-                "🗂️ Loading or building Qdrant vector store...",
-                state.chat_history, progress, state.to_gradio(),
+                yield qa_progress_update(
+                    (
+                        f"✅ Reusing transcript already loaded in the session "
+                        f"({len(state.transcript_segments):,} segments)."
+                    ),
+                    40,
+                )
+            # ==============================================================
+            # Retrieval chunk preparation
+            # ==============================================================
+            yield qa_progress_update(
+                "🔎 Checking the retrieval-chunk cache...",
+                42,
             )
-            vector_store = get_or_create_vector_store(state, runtime)
 
-            # ── Hybrid Dense + BM25 search ───────────────────────────────────
-            progress = 80
-            yield (
-                "🔎 Running hybrid dense+BM25 search...",
-                state.chat_history, progress, state.to_gradio(),
+            yield qa_progress_update(
+                "🧩 Loading or building semantic retrieval chunks...",
+                45,
             )
+
+            with log_time("Retrieval chunk preparation"):
+
+                chunk_source = get_or_create_chunks(
+                    state,
+                    runtime,
+                )
+
+            source_messages = {
+                "session": "Reused retrieval chunks from the current session.",
+                "disk": "Loaded retrieval chunks from the disk cache.",
+                "built": "Generated new semantic retrieval chunks.",
+            }
+
+            yield qa_progress_update(
+                f"✅ {source_messages[chunk_source]} "
+                f"({len(state.chunks):,} chunks).",
+                53,
+            )
+
+            # ==============================================================
+            # QDRANT VECTOR STORE
+            # ==============================================================
+
+            yield qa_progress_update(
+                "🔌 Checking the Qdrant vector-store cache...",
+                55,
+            )
+
+            yield qa_progress_update(
+                "🗂️ Loading or building the Qdrant collection...",
+                58,
+            )
+            with log_time("QDRANT VECTOR STORE"):
+
+                vector_store = get_or_create_vector_store(
+                    state,
+                    runtime,
+                )
+
+            yield qa_progress_update(
+                (
+                    f"✅ Qdrant vector store ready "
+                    f"for video {state.video_id} "
+                    f"({len(state.chunks):,} chunks)."
+                ),
+                68,
+            )
+
+            # ==============================================================
+            # HYBRID DENSE + BM25 SEARCH
+            # ==============================================================
+
+            yield qa_progress_update(
+                "🔎 Starting dense vector and BM25 retrieval...",
+                70,
+            )
+
+            yield qa_progress_update(
+                "🧠 Searching the Qdrant vector collection...",
+                72,
+            )
+
             with log_time("Hybrid dense+BM25 search"):
+
                 docs, updated_bm25 = hybrid_search(
                     question=question,
                     vector_store=vector_store,
                     chunks=state.chunks,
                     cached_bm25=state.bm25_index,
                 )
+
                 state.bm25_index = updated_bm25  # Persist in state
 
                 # Sync BM25 back to memory cache (thread-safe)
                 # Qdrant-only cache key: no vector_db_type component
-                cache_key = (state.video_id, state.transcript_hash)
-                _VECTOR_STORE_CACHE.update_bm25(cache_key, updated_bm25, BM25_CONFIG_HASH,)
+                cache_key = (
+                    state.video_id,
+                    state.transcript_hash,
+                )
+
+                _VECTOR_STORE_CACHE.update_bm25(
+                    cache_key,
+                    updated_bm25,
+                    BM25_CONFIG_HASH,
+                )
+
+                yield qa_progress_update(
+                    f"✅ Hybrid retrieval completed. "
+                    f"Retrieved {len(docs)} relevant chunks.",
+                    83,
+                )
 
             if not docs:
                 state.chat_history.append({"role": "user", "content": question})

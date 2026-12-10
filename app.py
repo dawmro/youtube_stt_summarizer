@@ -5379,64 +5379,191 @@ def _make_qa_handler(runtime: RuntimeDeps):
                 state.chat_history.append({"role": "assistant", "content": "I couldn't find relevant transcript evidence for that question."})
                 yield "✅ Answer ready.", state.chat_history, 100, state.to_gradio()
                 return
-            
-            # Use speaker labels if enabled via "Detect Speakers" button
-            speakers = None
-            if state.use_speaker_labels:
-                speakers = load_cached_diarization(state.video_id, state.transcript_hash)
-                # If flag is set but cache is missing/empty, speakers remains None -> safe fallback
 
-            context, source_lookup = build_context_with_sources(docs, state.video_id, speakers=speakers)
-            # logger.info("CONTEXT PREVIEW:\n%s", context[:1500])
+            # ==============================================================
+            # BUILD CONTEXT
+            # ==============================================================
+
+            speakers = None
+
+            # Use speaker labels if enabled via "Detect Speakers" button
+            if state.use_speaker_labels:
+
+                yield qa_progress_update(
+                    "👥 Loading cached speaker labels...",
+                    85,
+                )
+
+                # If flag is set but cache is missing/empty, speakers remains None -> safe fallback
+                speakers = load_cached_diarization(
+                    state.video_id,
+                    state.transcript_hash,
+                )
+            
+            yield qa_progress_update(
+                "📝 Building transcript context and source references...",
+                86,
+            )
+
+            context, source_lookup = build_context_with_sources(
+                docs,
+                state.video_id,
+                speakers=speakers,
+            )
+
             if not context.strip():
-                state.chat_history.append({"role": "user", "content": question})
-                state.chat_history.append({"role": "assistant", "content": "I couldn't build usable context from the retrieved chunks."})
-                yield "✅ Answer ready.", state.chat_history, 100, state.to_gradio()
+
+                state.chat_history.extend([
+                    {
+                        "role": "user",
+                        "content": question,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "I couldn't build usable context "
+                            "from the retrieved chunks."
+                        ),
+                    },
+                ])
+
+                yield qa_progress_update(
+                    "⚠️ Retrieval completed, but context construction failed.",
+                    100,
+                )
+
                 return
             
+            context_tokens = estimate_tokens(context)
+
+            yield qa_progress_update(
+                (
+                    f"✅ Context prepared from {len(source_lookup)} "
+                    f"sources ({context_tokens:,} estimated tokens)."
+                ),
+                88,
+            )
+            
+            # ==============================================================
+            # PREPARE HISTORY AND PROMPT
+            # ==============================================================
+
+            yield qa_progress_update(
+                "💬 Preparing previous conversation history...",
+                89,
+            )
+
             # ── Format history for prompt (messages format) ──────────────
             history_str = "\n".join(
-                f"{msg['role'].capitalize()}: {msg['content']}" 
-                for msg in state.chat_history[-10:]  # last 5 turns
-                if not (msg["role"] == "assistant" and "don't have enough information" in msg["content"].lower())
+                f"{msg['role'].capitalize()}: {msg['content']}"
+                for msg in state.chat_history[-10:]
+                if not (
+                    msg["role"] == "assistant"
+                    and "don't have enough information" in msg["content"].lower()
+                )
             ) if state.chat_history else "None"
 
-            # ── LLM answer generation ────────────────────────────────────────
-            progress = 90
-            yield (
-                f"🧠 Context ready ({estimate_tokens(context)} tokens). Generating answer...",
-                state.chat_history, 
-                progress, 
-                state.to_gradio()
+            yield qa_progress_update(
+                "🧩 Preparing the Q&A prompt...",
+                90,
+            )
+
+            tpl = (
+                state.qa_prompt_override
+                or get_prompt_template(runtime.qa_chain)
+            )
+
+            # ==============================================================
+            # LLM GENERATION
+            # ==============================================================
+
+            yield qa_progress_update(
+                "📤 Sending the question and transcript context to Ollama...",
+                91,
+            )
+
+            yield qa_progress_update(
+                "⏳ Waiting for Ollama to generate the answer...",
+                93,
             )
 
             with log_time("QA generation"):
-                tpl = state.qa_prompt_override or get_prompt_template(runtime.qa_chain)
-                # logger.info("QA PROMPT TEMPLATE:\n%s", tpl)
-                # logger.info("QUESTION: %s", question)
-                # logger.info("QA TEMPLATE:\n%s", tpl[:2000])
-                # logger.info("CONTEXT PREVIEW:\n%s", context[:2000])
-                raw_answer = run_llm_dynamic(runtime.llm, tpl, {
-                    "context": context, "question": question, "chat_history": history_str
-                })
 
-            rendered_answer = render_clickable_answer(raw_answer, source_lookup)
+                raw_answer = run_llm_dynamic(
+                    runtime.llm,
+                    tpl,
+                    {
+                        "context": context,
+                        "question": question,
+                        "chat_history": history_str,
+                    },
+                )
 
-            # ── Append to history in Gradio messages format ──────────────
-            state.chat_history.append({"role": "user", "content": question})
-            state.chat_history.append({"role": "assistant", "content": rendered_answer})
+            if not raw_answer or not raw_answer.strip():
+                raise RuntimeError(
+                    "Ollama returned an empty answer."
+                )
 
-            yield "✅ Answer ready.", state.chat_history, 100, state.to_gradio()
+
+            yield qa_progress_update(
+                f"✅ Ollama returned an answer ({len(raw_answer):,} characters).",
+                97,
+            )
+
+            # ==============================================================
+            # RENDER CITATIONS
+            # ==============================================================
+
+            yield qa_progress_update(
+                "🔗 Rendering clickable YouTube timestamp citations...",
+                98,
+            )
+
+            rendered_answer = render_clickable_answer(
+                raw_answer,
+                source_lookup,
+            )
+
+            # ==============================================================
+            # UPDATE CONVERSATION
+            # ==============================================================
+
+            yield qa_progress_update(
+                "💬 Updating conversation history...",
+                99,
+            )
+
+            state.chat_history.extend([
+                {
+                    "role": "user",
+                    "content": question,
+                },
+                {
+                    "role": "assistant",
+                    "content": rendered_answer,
+                },
+            ])
+
+            yield qa_progress_update(
+                "✅ Answer ready.",
+                100,
+            )
 
         except BaseException as exc:
             is_cancel = isinstance(exc, (KeyboardInterrupt, GeneratorExit)) or "cancel" in type(exc).__name__.lower()
             
             if is_cancel:
                 logger.info("Q&A pipeline cancelled by user.")
-                yield "⛔ Cancelled by user.", state.chat_history, 0, state.to_gradio()
+                yield qa_progress_update(
+                    f"⛔ Cancelled by user.",
+                    progress,
+                )
             else:
                 logger.exception("Q&A pipeline error")
-                yield f"❌ Error: {exc}", state.chat_history, 0, state.to_gradio()
+                yield qa_progress_update(
+                    f"❌ Q&A pipeline error: {exc}",
+                    progress,
+                )
             return  # Critical: clean exit
         
     return answer_question_gradio
